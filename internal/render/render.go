@@ -38,6 +38,9 @@ dns:
   ipv6: false
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
+  default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
   nameserver:
     - https://dns.alidns.com/dns-query
     - https://doh.pub/dns-query
@@ -47,11 +50,30 @@ dns:
   proxy-server-nameserver:
     - https://1.1.1.1/dns-query
     - https://8.8.8.8/dns-query
+  nameserver-policy:
+    "+.aaplimg.com": https://223.5.5.5/dns-query
+    "+.cdn-apple.com": https://223.5.5.5/dns-query
+    "+.itunes.apple.com": https://223.5.5.5/dns-query
+    "+.mzstatic.com": https://223.5.5.5/dns-query
   fake-ip-filter:
     - "*.lan"
     - "*.local"
     - "*.msftconnecttest.com"
     - "*.msftncsi.com"
+    - "localhost"
+    - "+.qq.com"
+    - "+.qq.com.cn"
+    - "+.wechat.com"
+    - "+.wechatapp.com"
+    - "+.qpic.cn"
+    - "+.gtimg.cn"
+    - "+.qlogo.cn"
+    - "+.tenpay.com"
+    - "+.apple.com"
+    - "+.mzstatic.com"
+    - "+.aaplimg.com"
+    - "+.cdn-apple.com"
+    - "+.icloud.com"
 
 proxies:
 `)

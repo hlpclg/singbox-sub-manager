@@ -93,3 +93,61 @@ func TestClashYAMLStructuralChecks(t *testing.T) {
 		}
 	}
 }
+
+func TestClashYAMLDNSGroupReference(t *testing.T) {
+	header := "proxies:\n  - name: N1\nproxy-groups:\n  - name: G1\n    proxies:\n      - N1\nrules:\n  - MATCH,G1\n"
+
+	valid := map[string]string{
+		"nameserver group and params": header + `dns:
+  nameserver:
+    - https://dns.google/dns-query#G1
+    - https://dns.google/dns-query#G1&h3=true
+    - https://dns.google/dns-query#N1
+    - https://223.5.5.5/dns-query#DIRECT
+    - https://8.8.8.8/dns-query#h3=true&ecs=1.1.1.1/24
+  fallback:
+    - https://1.1.1.1/dns-query#G1&h3=true
+  nameserver-policy:
+    "a.example.com": https://dns.google/dns-query#G1
+    "b.example.com":
+      - https://223.5.5.5/dns-query
+      - https://dns.google/dns-query#G1&h3=true
+    "c.example.com": https://8.8.8.8/dns-query#h3=true
+`,
+	}
+	for name, doc := range valid {
+		t.Run("valid/"+name, func(t *testing.T) {
+			if err := ClashYAML(doc); err != nil {
+				t.Fatalf("valid doc rejected: %v", err)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name    string
+		doc     string
+		wantErr string
+	}{
+		{"nameserver undefined group", header + "dns:\n  nameserver:\n    - https://dns.google/dns-query#ghost\n", "ghost"},
+		{"nameserver undefined group with params", header + "dns:\n  nameserver:\n    - https://dns.google/dns-query#ghost&h3=true\n", "ghost"},
+		{"nameserver leading space target", header + "dns:\n  nameserver:\n    - \"https://dns.google/dns-query# G1\"\n", " G1"},
+		{"nameserver reject target", header + "dns:\n  nameserver:\n    - https://dns.google/dns-query#REJECT\n", "REJECT"},
+		{"fallback undefined group", header + "dns:\n  fallback:\n    - https://1.1.1.1/dns-query#ghost\n", "ghost"},
+		{"policy scalar undefined group", header + "dns:\n  nameserver-policy:\n    \"a.example.com\": https://dns.google/dns-query#ghost\n", "ghost"},
+		{"policy list undefined group", header + "dns:\n  nameserver-policy:\n    \"a.example.com\":\n      - https://223.5.5.5/dns-query\n      - https://dns.google/dns-query#ghost&h3=true\n", "ghost"},
+		{"policy map value rejected", header + "dns:\n  nameserver-policy:\n    \"a.example.com\":\n      nested: true\n", "expected string or string list"},
+		{"policy null value rejected", header + "dns:\n  nameserver-policy:\n    \"a.example.com\": null\n", "got null"},
+		{"policy list non-scalar rejected", header + "dns:\n  nameserver-policy:\n    \"a.example.com\":\n      - nested: true\n", "expected string entry in list"},
+	}
+	for _, tc := range invalid {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			err := ClashYAML(tc.doc)
+			if err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error %q does not contain %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}

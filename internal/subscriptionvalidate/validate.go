@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -83,6 +84,11 @@ func Validate(ns []nodes.Node) (Rendered, error) {
 
 // clashStructure is the decode target for ClashYAML.
 type clashStructure struct {
+	DNS struct {
+		Nameserver       []string             `yaml:"nameserver"`
+		Fallback         []string             `yaml:"fallback"`
+		NameserverPolicy map[string]yaml.Node `yaml:"nameserver-policy"`
+	} `yaml:"dns"`
 	Proxies []struct {
 		Name string `yaml:"name"`
 	} `yaml:"proxies"`
@@ -176,5 +182,85 @@ func ClashYAML(doc string) error {
 		}
 	}
 
+	dnsTargetValid := func(target string) bool {
+		return groupNames[target] || proxyNames[target] || target == "DIRECT"
+	}
+	checkDNSEntry := func(section, entry string) error {
+		target := extractDNSTarget(entry)
+		if target != "" && !dnsTargetValid(target) {
+			return fmt.Errorf("dns %s entry %q references undefined target %q", section, entry, target)
+		}
+		return nil
+	}
+	for _, entry := range cfg.DNS.Nameserver {
+		if err := checkDNSEntry("nameserver", entry); err != nil {
+			return err
+		}
+	}
+	for _, entry := range cfg.DNS.Fallback {
+		if err := checkDNSEntry("fallback", entry); err != nil {
+			return err
+		}
+	}
+	policyKeys := make([]string, 0, len(cfg.DNS.NameserverPolicy))
+	for k := range cfg.DNS.NameserverPolicy {
+		policyKeys = append(policyKeys, k)
+	}
+	sort.Strings(policyKeys)
+	for _, k := range policyKeys {
+		entries, err := dnsPolicyEntries(cfg.DNS.NameserverPolicy[k])
+		if err != nil {
+			return fmt.Errorf("dns nameserver-policy %q: %w", k, err)
+		}
+		for _, entry := range entries {
+			if err := checkDNSEntry("nameserver-policy "+k, entry); err != nil {
+				return err
+			}
+		}
+	}
+
 	return nil
+}
+
+// extractDNSTarget returns the proxy/group target from a Mihomo DNS server
+// entry's "#<target>[&key=val...]" fragment, or "" when no target is present
+// (e.g., no "#" or the first fragment segment is a "key=value" parameter like
+// "#h3=true").
+func extractDNSTarget(entry string) string {
+	_, frag, ok := strings.Cut(entry, "#")
+	if !ok {
+		return ""
+	}
+	first, _, _ := strings.Cut(frag, "&")
+	if first == "" || strings.Contains(first, "=") {
+		return ""
+	}
+	return first
+}
+
+func dnsPolicyEntries(n yaml.Node) ([]string, error) {
+	if n.Kind == yaml.AliasNode && n.Alias != nil {
+		n = *n.Alias
+	}
+	switch n.Kind {
+	case yaml.ScalarNode:
+		if n.Tag == "!!null" {
+			return nil, fmt.Errorf("expected string or string list, got null")
+		}
+		return []string{n.Value}, nil
+	case yaml.SequenceNode:
+		out := make([]string, 0, len(n.Content))
+		for _, item := range n.Content {
+			if item.Kind == yaml.AliasNode && item.Alias != nil {
+				item = item.Alias
+			}
+			if item.Kind != yaml.ScalarNode || item.Tag == "!!null" {
+				return nil, fmt.Errorf("expected string entry in list")
+			}
+			out = append(out, item.Value)
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("expected string or string list")
+	}
 }
