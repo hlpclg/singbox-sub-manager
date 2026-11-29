@@ -59,9 +59,20 @@ var ruleProviders = []ruleProvider{
 
 const ruleProviderURLPrefix = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/"
 
-// clashRules is the complete 44-line rule list from design §4.2, in
-// order.
+// clashRules is the complete 55-line rule list from v0.10.2 design §3
+// (supersedes v0.8 design §4.2), in order.
 var clashRules = []string{
+	"DOMAIN-SUFFIX,local,DIRECT",
+	"IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+	"IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+	"IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+	"IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+	"IP-CIDR6,::1/128,DIRECT,no-resolve",
+	"IP-CIDR6,fc00::/7,DIRECT,no-resolve",
+	"IP-CIDR6,fe80::/10,DIRECT,no-resolve",
+	"DOMAIN-SUFFIX,aaplimg.com,DIRECT",
+	"DOMAIN-SUFFIX,mzstatic.com,DIRECT",
+	"DOMAIN-SUFFIX,cdn-apple.com,DIRECT",
 	"DOMAIN-SUFFIX,chatgpt.com,AI服务",
 	"DOMAIN-SUFFIX,openai.com,AI服务",
 	"DOMAIN-SUFFIX,oaistatic.com,AI服务",

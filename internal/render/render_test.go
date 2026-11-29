@@ -21,6 +21,18 @@ var twoEnabledNodes = []nodes.Node{
 
 // clashConfig is a minimal decode target for the tests in this file.
 type clashConfig struct {
+	DNS struct {
+		Enable                bool              `yaml:"enable"`
+		IPv6                  bool              `yaml:"ipv6"`
+		EnhancedMode          string            `yaml:"enhanced-mode"`
+		FakeIPRange           string            `yaml:"fake-ip-range"`
+		DefaultNameserver     []string          `yaml:"default-nameserver"`
+		Nameserver            []string          `yaml:"nameserver"`
+		Fallback              []string          `yaml:"fallback"`
+		ProxyServerNameserver []string          `yaml:"proxy-server-nameserver"`
+		NameserverPolicy      map[string]string `yaml:"nameserver-policy"`
+		FakeIPFilter          []string          `yaml:"fake-ip-filter"`
+	} `yaml:"dns"`
 	Proxies []struct {
 		Name              string `yaml:"name"`
 		Type              string `yaml:"type"`
@@ -129,9 +141,20 @@ func TestClashServiceGroupDefaultEgress(t *testing.T) {
 	}
 }
 
-// wantRules is the complete 44-line rule list transcribed verbatim
-// from design §4.2.
+// wantRules is the complete 55-line rule list transcribed verbatim
+// from v0.10.2 design §3 (supersedes v0.8 design §4.2).
 var wantRules = []string{
+	"DOMAIN-SUFFIX,local,DIRECT",
+	"IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+	"IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+	"IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+	"IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+	"IP-CIDR6,::1/128,DIRECT,no-resolve",
+	"IP-CIDR6,fc00::/7,DIRECT,no-resolve",
+	"IP-CIDR6,fe80::/10,DIRECT,no-resolve",
+	"DOMAIN-SUFFIX,aaplimg.com,DIRECT",
+	"DOMAIN-SUFFIX,mzstatic.com,DIRECT",
+	"DOMAIN-SUFFIX,cdn-apple.com,DIRECT",
 	"DOMAIN-SUFFIX,chatgpt.com,AI服务",
 	"DOMAIN-SUFFIX,openai.com,AI服务",
 	"DOMAIN-SUFFIX,oaistatic.com,AI服务",
@@ -178,7 +201,8 @@ var wantRules = []string{
 	"MATCH,节点选择",
 }
 
-// R4: rules list matches design §4.2 exactly (count, content, order).
+// R4: rules list matches v0.10.2 design §3 (supersedes v0.8 design §4.2)
+// exactly (count, content, order).
 func TestClashRulesExactList(t *testing.T) {
 	cfg := decodeClash(t, Clash(twoEnabledNodes))
 	if len(cfg.Rules) != len(wantRules) {
@@ -334,11 +358,9 @@ func TestClashRuleProvidersMatchTable(t *testing.T) {
 	}
 }
 
-// r7Baseline is the v0.7.1 render output (up to, but not including,
-// "\nproxy-groups:") for twoEnabledNodes, generated from the
-// unmodified render.go at commit 5e26383 (see task-1-report.md for
-// the exact generation procedure). It must remain byte-identical in
-// the v0.8 output (design §4.3).
+// r7Baseline is the v0.10.2 render output (up to, but not including,
+// "\nproxy-groups:") for twoEnabledNodes per v0.10.2 design §4
+// (supersedes v0.8 design §4.3).
 const r7Baseline = `mixed-port: 7890
 allow-lan: false
 mode: rule
@@ -360,6 +382,9 @@ dns:
   ipv6: false
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
+  default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
   nameserver:
     - https://dns.alidns.com/dns-query
     - https://doh.pub/dns-query
@@ -369,11 +394,30 @@ dns:
   proxy-server-nameserver:
     - https://1.1.1.1/dns-query
     - https://8.8.8.8/dns-query
+  nameserver-policy:
+    "+.aaplimg.com": https://223.5.5.5/dns-query
+    "+.cdn-apple.com": https://223.5.5.5/dns-query
+    "+.itunes.apple.com": https://223.5.5.5/dns-query
+    "+.mzstatic.com": https://223.5.5.5/dns-query
   fake-ip-filter:
     - "*.lan"
     - "*.local"
     - "*.msftconnecttest.com"
     - "*.msftncsi.com"
+    - "localhost"
+    - "+.qq.com"
+    - "+.qq.com.cn"
+    - "+.wechat.com"
+    - "+.wechatapp.com"
+    - "+.qpic.cn"
+    - "+.gtimg.cn"
+    - "+.qlogo.cn"
+    - "+.tenpay.com"
+    - "+.apple.com"
+    - "+.mzstatic.com"
+    - "+.aaplimg.com"
+    - "+.cdn-apple.com"
+    - "+.icloud.com"
 
 proxies:
   - name: "JP-HY2"
@@ -398,9 +442,9 @@ proxies:
     alpn: [h3]
 `
 
-// R7: output before "\nproxy-groups:" equals the v0.7.1 baseline byte
-// for byte (design §4.3, unchanged tun/dns/proxies).
-func TestClashUnchangedPrefixMatchesV071Baseline(t *testing.T) {
+// R7: output before "\nproxy-groups:" equals the v0.10.2 baseline byte
+// for byte (v0.10.2 design §4, supersedes v0.8 design §4.3).
+func TestClashPrefixBaseline(t *testing.T) {
 	out := Clash(twoEnabledNodes)
 	idx := strings.Index(out, "\nproxy-groups:")
 	if idx < 0 {
@@ -408,7 +452,54 @@ func TestClashUnchangedPrefixMatchesV071Baseline(t *testing.T) {
 	}
 	got := out[:idx]
 	if got != r7Baseline {
-		t.Errorf("prefix before proxy-groups changed from v0.7.1 baseline\n--- got ---\n%s\n--- want ---\n%s", got, r7Baseline)
+		t.Errorf("prefix before proxy-groups changed from v0.10.2 baseline\n--- got ---\n%s\n--- want ---\n%s", got, r7Baseline)
+	}
+}
+
+// TestClashDNSConfiguration asserts semantic invariants of the v0.10.2
+// dns section as a complement to the byte-exact R7 baseline.
+func TestClashDNSConfiguration(t *testing.T) {
+	cfg := decodeClash(t, Clash(twoEnabledNodes))
+	if !cfg.DNS.Enable || cfg.DNS.IPv6 || cfg.DNS.EnhancedMode != "fake-ip" {
+		t.Fatalf("unexpected basic dns settings: %+v", cfg.DNS)
+	}
+	wantDefaultNS := []string{"223.5.5.5", "119.29.29.29"}
+	if len(cfg.DNS.DefaultNameserver) != len(wantDefaultNS) {
+		t.Fatalf("default-nameserver = %v, want %v", cfg.DNS.DefaultNameserver, wantDefaultNS)
+	}
+	for i, want := range wantDefaultNS {
+		if cfg.DNS.DefaultNameserver[i] != want {
+			t.Errorf("default-nameserver[%d] = %q, want %q", i, cfg.DNS.DefaultNameserver[i], want)
+		}
+	}
+	wantPolicy := map[string]string{
+		"+.aaplimg.com":      "https://223.5.5.5/dns-query",
+		"+.cdn-apple.com":    "https://223.5.5.5/dns-query",
+		"+.itunes.apple.com": "https://223.5.5.5/dns-query",
+		"+.mzstatic.com":     "https://223.5.5.5/dns-query",
+	}
+	if len(cfg.DNS.NameserverPolicy) != len(wantPolicy) {
+		t.Fatalf("nameserver-policy = %v, want %v", cfg.DNS.NameserverPolicy, wantPolicy)
+	}
+	for k, want := range wantPolicy {
+		if got := cfg.DNS.NameserverPolicy[k]; got != want {
+			t.Errorf("nameserver-policy[%q] = %q, want %q", k, got, want)
+		}
+	}
+	seen := make(map[string]bool, len(cfg.DNS.FakeIPFilter))
+	for _, entry := range cfg.DNS.FakeIPFilter {
+		if strings.HasPrefix(entry, "geosite:") {
+			t.Errorf("fake-ip-filter must not depend on geosite: %q", entry)
+		}
+		if seen[entry] {
+			t.Errorf("duplicate fake-ip-filter entry: %q", entry)
+		}
+		seen[entry] = true
+	}
+	for _, required := range []string{"localhost", "+.qq.com", "+.apple.com", "+.aaplimg.com", "+.cdn-apple.com"} {
+		if !seen[required] {
+			t.Errorf("fake-ip-filter missing required entry %q", required)
+		}
 	}
 }
 
