@@ -165,10 +165,11 @@ acquire_monitor_lock() {
 #      (no fd flags present), or error (partial/unexpected output).
 # Prints "supported" or "legacy" to stdout and returns 0; returns 1 on probe error.
 probe_proxyctl_fd_handoff() {
-  local bin="$1" subcmd="$2" out="" rc=0
-  command -v timeout >/dev/null 2>&1 || return 1
+  local bin="$1" subcmd="$2" timeout_cmd="" out="" rc=0
+  timeout_cmd="$(command -v gnutimeout || command -v timeout)" || return 1
+  [[ "$("$timeout_cmd" --version 2>/dev/null)" == *"GNU coreutils"* ]] || return 1
   [[ "${PROBE_TIMEOUT:-}" =~ ^[1-9][0-9]*$ ]] || return 1
-  out="$(timeout -s KILL "$PROBE_TIMEOUT" "$bin" "$subcmd" --help </dev/null 2>&1 8>&- 9>&-)" || rc=$?
+  out="$("$timeout_cmd" -s KILL "$PROBE_TIMEOUT" "$bin" "$subcmd" --help </dev/null 2>&1 8>&- 9>&-)" || rc=$?
   case "$subcmd" in
     restore)
       [[ "$rc" -eq 0 ]] || return 1
@@ -2339,10 +2340,11 @@ run_proxyctl_health() {
 #      when complete help text was printed); callers must abort rather than
 #      degrading to a snapshot-free upgrade.
 proxyctl_supports_config_snapshot() {
-  local bin="$1" b_out="" b_rc=0 r_out="" r_rc=0
-  command -v timeout >/dev/null 2>&1 || return 1
+  local bin="$1" timeout_cmd="" b_out="" b_rc=0 r_out="" r_rc=0
+  timeout_cmd="$(command -v gnutimeout || command -v timeout)" || return 1
+  [[ "$("$timeout_cmd" --version 2>/dev/null)" == *"GNU coreutils"* ]] || return 1
   [[ "${PROBE_TIMEOUT:-}" =~ ^[1-9][0-9]*$ ]] || return 1
-  b_out="$(timeout -s KILL "$PROBE_TIMEOUT" "$bin" backup --help </dev/null 2>&1 8>&- 9>&-)" || b_rc=$?
+  b_out="$("$timeout_cmd" -s KILL "$PROBE_TIMEOUT" "$bin" backup --help </dev/null 2>&1 8>&- 9>&-)" || b_rc=$?
   if [[ "$b_rc" -eq 0 ]]; then
     if probe_proxyctl_fd_handoff "$bin" restore >/dev/null; then
       return 0
@@ -2350,7 +2352,7 @@ proxyctl_supports_config_snapshot() {
     return 1
   fi
   if [[ "$b_rc" -eq 2 && "$b_out" == *"usage: proxyctl <command>"* && "$b_out" != *"usage: proxyctl backup"* ]]; then
-    r_out="$(timeout -s KILL "$PROBE_TIMEOUT" "$bin" restore --help </dev/null 2>&1 8>&- 9>&-)" || r_rc=$?
+    r_out="$("$timeout_cmd" -s KILL "$PROBE_TIMEOUT" "$bin" restore --help </dev/null 2>&1 8>&- 9>&-)" || r_rc=$?
     if [[ "$r_rc" -eq 2 && "$r_out" == *"usage: proxyctl <command>"* && "$r_out" != *"usage: proxyctl restore"* ]]; then
       return 2
     fi

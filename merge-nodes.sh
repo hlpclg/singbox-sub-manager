@@ -479,10 +479,11 @@ mkdir -p "$OUT"
 PROBE_TIMEOUT="${PROBE_TIMEOUT:-10}"
 
 probe_proxyctl_merge_fd_handoff() {
-  local bin="$1" out="" rc=0
-  command -v timeout >/dev/null 2>&1 || return 1
+  local bin="$1" timeout_cmd="" out="" rc=0
+  timeout_cmd="$(command -v gnutimeout || command -v timeout)" || return 1
+  [[ "$("$timeout_cmd" --version 2>/dev/null)" == *"GNU coreutils"* ]] || return 1
   [[ "${PROBE_TIMEOUT:-}" =~ ^[1-9][0-9]*$ ]] || return 1
-  out="$(timeout -s KILL "$PROBE_TIMEOUT" "$bin" merge --help </dev/null 2>&1 8>&- 9>&-)" || rc=$?
+  out="$("$timeout_cmd" -s KILL "$PROBE_TIMEOUT" "$bin" merge --help </dev/null 2>&1 8>&- 9>&-)" || rc=$?
   [[ "$rc" -eq 0 || "$rc" -eq 2 ]] || return 1
   if [[ "$out" != *"Usage of merge:"* ]] && { [[ "$out" != *"-nodes"* ]] || [[ "$out" != *"-output"* ]]; }; then
     return 1
