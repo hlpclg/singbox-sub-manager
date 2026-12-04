@@ -195,15 +195,35 @@ func isMeaningful(line string) bool {
 	return t != "" && !strings.HasPrefix(t, "#")
 }
 
+func isSchemaVersion2Header(line string) bool {
+	t := strings.TrimSpace(line)
+	if !strings.HasPrefix(t, "#") {
+		return false
+	}
+	rest := strings.TrimSpace(strings.TrimPrefix(t, "#"))
+	if !strings.HasPrefix(rest, "schema-version:") {
+		return false
+	}
+	ver := strings.TrimSpace(strings.TrimPrefix(rest, "schema-version:"))
+	return ver == "2"
+}
+
 func detectFormat(lines []string) Format {
+	sawSchemaV2 := false
 	for _, l := range lines {
 		if !isMeaningful(l) {
+			if isSchemaVersion2Header(l) {
+				sawSchemaV2 = true
+			}
 			continue
 		}
 		if strings.HasPrefix(strings.TrimSpace(l), "[") {
 			return FormatSectioned
 		}
 		return FormatLegacy
+	}
+	if sawSchemaV2 {
+		return FormatSectioned
 	}
 	return FormatEmpty
 }

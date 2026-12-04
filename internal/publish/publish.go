@@ -580,11 +580,8 @@ func Precheck(env *Env, minVersion string) (*Plan, error) {
 	if err != nil {
 		return nil, fmt.Errorf("nodes.conf: %w", err)
 	}
-	switch format {
-	case nodes.FormatLegacy:
+	if format == nodes.FormatLegacy {
 		return nil, errors.New("legacy nodes.conf detected; run 'proxyctl node migrate' first")
-	case nodes.FormatEmpty:
-		return nil, errors.New("nodes.conf has no nodes; add one with 'proxyctl node add' first")
 	}
 	raw, err := os.ReadFile(lay.NodesConf)
 	if err != nil {
@@ -884,6 +881,9 @@ func Run(ctx context.Context, env *Env, p Params) Result {
 	next, changed, err := ApplyMutation(plan.Nodes, p.Mutation)
 	if err != nil {
 		return preTxnFail(err)
+	}
+	if len(plan.Nodes) == 0 && len(next) == 0 {
+		return preTxnFail(errors.New("nodes.conf has no nodes; add one with 'proxyctl node add --publish' first"))
 	}
 	enabled := nodes.Enabled(next)
 	if len(enabled) == 0 {

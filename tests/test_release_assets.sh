@@ -5,7 +5,7 @@
 # root, so it runs unchanged as root and as uid 1000.
 #
 #   synthetic mode (default)
-#     - the three scripts carry the same version, v0.10.2;
+#     - the three scripts carry the same version, v0.11.0;
 #     - ci.yml and release.yml both register every script and every
 #       tests/test_*.sh for `bash -n`, ShellCheck and execution (rules below);
 #     - release.yml publishes exactly the two binaries, the three scripts and
@@ -51,7 +51,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CI_YML="${CI_YML:-$REPO_ROOT/.github/workflows/ci.yml}"
 RELEASE_YML="${RELEASE_YML:-$REPO_ROOT/.github/workflows/release.yml}"
-TARGET_VERSION="v0.10.2"
+TARGET_VERSION="v0.11.0"
 TEST_DIR="$(mktemp -d)"
 trap 'rm -rf "$TEST_DIR"' EXIT
 
@@ -467,9 +467,40 @@ test_dist() {
   done
 }
 
+test_release_tag_gate() {
+  local tag_line build_line publish_line gate_script tag
+  tag_line="$(grep -nF '# release-tag-gate' "$RELEASE_YML" | head -n 1 | cut -d: -f1 || true)"
+  build_line="$(grep -n 'name: Build and validate proxyctl' "$RELEASE_YML" | head -n 1 | cut -d: -f1 || true)"
+  publish_line="$(grep -n 'uses: softprops/action-gh-release@' "$RELEASE_YML" | head -n 1 | cut -d: -f1 || true)"
+
+  expect "release.yml has strict numeric tag gate (# release-tag-gate)" test -n "$tag_line"
+  expect "release.yml tag gate runs before Build and Publish" \
+    bash -c '[[ -n "$1" && -n "$2" && -n "$3" && "$1" -lt "$2" && "$2" -lt "$3" ]]' _ \
+    "$tag_line" "$build_line" "$publish_line"
+
+  gate_script="$TEST_DIR/release-tag-gate.sh"
+  awk '
+    /- name: Validate release tag/ { in_step = 1; next }
+    in_step && /^[[:space:]]+run:[[:space:]]*\|/ { in_run = 1; next }
+    in_run && /^      - / { exit }
+    in_run { sub(/^          /, ""); print }
+  ' "$RELEASE_YML" > "$gate_script"
+  expect "extracted Validate release tag script is non-empty" test -s "$gate_script"
+
+  for tag in v0.11.0 v1.0.0 v10.20.30 v0.0.0; do
+    expect "release tag gate accepts valid numeric tag '$tag'" \
+      env GITHUB_REF_NAME="$tag" bash "$gate_script"
+  done
+  for tag in v0.11.0-rc1 v0.11.0-beta.1 v0.11 v01.0.0 v0.01.0 v0.11.00 0.11.0 v1.2.3+build ""; do
+    expect "release tag gate rejects invalid tag '$tag'" \
+      bash -c '! GITHUB_REF_NAME="$1" bash "$2" 2>/dev/null' _ "$tag" "$gate_script"
+  done
+}
+
 main() {
   test_versions
   test_workflows
+  test_release_tag_gate
   test_checksums_synthetic
   if [[ -n "${DIST_DIR:-}" ]]; then
     test_dist "$DIST_DIR"

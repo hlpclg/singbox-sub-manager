@@ -1,10 +1,17 @@
 package health
 
+// Machine-readable status codes attached to degraded/warn results.
+const (
+	CodeUninitializedSubscription = "uninitialized_subscription"
+	CodeRemoteProbeRuntimeMissing = "remote_probe_runtime_missing"
+)
+
 // Result is one check's report.
 type Result struct {
 	ID         string `json:"id"`
 	Name       string `json:"name"`
 	Status     Status `json:"status"`
+	Code       string `json:"code,omitempty"`
 	Message    string `json:"message"`
 	DurationMS int64  `json:"duration_ms"`
 }

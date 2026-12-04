@@ -6,22 +6,18 @@
 
 ## 功能
 
-- 一键安装或更新 sing-box
-- 一键安装和配置 Caddy
-- 部署 Hysteria2 服务端及独立 VLESS Reality 节点
-- 自动生成随机订阅路径
-- 自动生成 FlClash/Mihomo 配置
-- 自动生成 Shadowrocket 订阅
-- 支持多个 Hysteria2 节点合并为一个订阅
-- 自动保留订阅 token、Hysteria2 密码和混淆密码
+- 一键部署纯订阅中心（Caddy + 域名证书 + 随机订阅路径 + `proxyctl` + `proxyctl-monitor.timer`）
+- 通过 `proxyctl node service` 独立部署 VLESS Reality 与 Hysteria2 节点（均支持与订阅中心同机共存；Reality 需非 TCP 80/443，Hysteria2 使用 UDP）
+- 自动生成 FlClash/Mihomo 配置与 Shadowrocket 订阅，支持多节点合并
+- 自动保留已有订阅 token 与 `nodes.conf`
 - 安装时自动修复旧版 Caddy APT source 与签名 key
 - 自动启用 BBR
 - 自动配置适合 macOS FlClash TUN 的规则
 - 优先代理 Google Play、Google、OpenAI、Claude、GitHub、YouTube 等服务
 - 国内域名、私有网络和 Apple 中国服务默认直连
-- Caddy 禁用 HTTP/3，避免与 Hysteria2 的 UDP 443 冲突
-- 一条命令备份全部持久化状态，恢复失败时按恢复前映像自动回滚
-- 升级 proxyctl 失败时自动回滚二进制、校验文件和配置
+- 组件化健康检查（`proxyctl health`）与按组件动态自愈（`proxyctl monitor`）
+- 一条命令备份纯订阅中心状态，恢复失败时按恢复前映像自动回滚
+- 升级 `proxyctl` 失败时自动回滚二进制、校验文件和配置
 
 ## 当前支持的系统
 
@@ -55,28 +51,21 @@
 
 ## 架构
 
-每台节点服务器运行：
-
-```text
-sing-box
-└── Hysteria2 / UDP 443
-```
-
-其中一台服务器同时作为订阅中心：
+订阅中心只负责订阅下发（纯订阅中心，不捆绑旧版 `sing-box.service`）：
 
 ```text
 Caddy
-├── HTTPS / TCP 443
+├── HTTPS / TCP 443 (/.well-known/proxyctl-health)
 ├── clash.yaml
 └── sr.txt
 ```
 
-多个节点可以合并到同一个订阅：
+所有代理节点（独立 VLESS Reality / Hysteria2 节点）由 `proxyctl node service` 独立管理，可部署在独立节点机或与订阅中心同机共存（Reality 须用非 TCP 80/443，Hysteria2 使用 UDP），再统一合并到同一个订阅：
 
 ```text
-JP-HY2 ─┐
-SG-HY2 ─┼──> 统一 clash.yaml / sr.txt
-US-HY2 ─┘
+Node-1 ─┐
+Node-2 ─┼──> 统一 clash.yaml / sr.txt
+Node-3 ─┘
 ```
 
 ## 部署前准备
@@ -92,9 +81,18 @@ US-HY2 ─┘
 
 | 协议 | 端口 | 用途 |
 |---|---:|---|
-| UDP | 443 | Hysteria2 |
 | TCP | 80 | Let's Encrypt 验证 |
-| TCP | 443 | HTTPS 订阅 |
+| TCP | 443 | 订阅中心 HTTPS 与 `/.well-known/proxyctl-health` 探测 |
+| TCP（可选） | 非 80/443（推荐 `8443`） | 同机部署独立 VLESS Reality 节点（由 `proxyctl node service` 管理） |
+| UDP（可选） | 任意（默认 `443` 或自定义如 `8443`） | 部署独立 Hysteria2 节点（`proxyctl node service install --type hysteria2`） |
+
+> **纯订阅中心说明**：`install-proxy.sh` 默认且仅安装纯订阅中心（Caddy + 域名证书 + 订阅目录 + token + `proxyctl` + `proxyctl-monitor.timer`，不再捆绑安装旧版 `sing-box.service` 与自签 Hysteria2）。新装空中心后使用 `sudo proxyctl node add --publish ...` 添加并发布首个节点即可完成闭环；首次发布前 `proxyctl health` 对未生成的订阅文件返回 `WARN`（`code: "uninitialized_subscription"`），`install-proxy.sh update` 允许该状态正常更新。
+>
+> **旧订阅中心一次性迁移**：若主机仍残留旧版 `/etc/sing-box/config.json` 或 `sing-box.service`，`install-proxy.sh install/update` 会拒绝执行；先运行：
+> ```bash
+> sudo systemctl disable --now sing-box && sudo rm -f /etc/systemd/system/sing-box.service /etc/sing-box/config.json && sudo systemctl daemon-reload
+> ```
+> 再重新运行 `sudo ./install-proxy.sh <domain> [email]` 刷新 Caddyfile（补齐 `/.well-known/proxyctl-health`）与 `install.json`（写入 `"mode": "center"`），原有 token 与 `nodes.conf` 自动保留。
 
 AWS EC2 用户需要同时检查：
 
@@ -118,30 +116,30 @@ chmod +x install-proxy.sh
 sudo ./install-proxy.sh sub.example.com admin@example.com
 ```
 
-安装器新装的订阅中心默认写出 legacy 格式节点；由于后续发布功能要求分节格式，安装完成后请立即执行一次迁移：
-
-```bash
-sudo proxyctl node migrate
-```
-
-或运行 `sudo proxyctl node` 进入菜单，按提示确认后完成迁移。
+新装的纯订阅中心会自动初始化分节格式空文件 `/etc/singbox-sub-manager/nodes.conf`（`# schema-version: 2`），无需手动迁移；安装完成后直接使用 `sudo proxyctl node add --publish ...` 添加并发布首个节点即可（老版本遗留的 legacy `nodes.conf` 仍可用 `sudo proxyctl node migrate` 转换）。
 
 ### 第二步：在独立节点机安装 VLESS Reality 服务
 
 在独立的节点机（Debian 12、Ubuntu 22.04/24.04/26.04）上执行两步首次安装：
 
 ```bash
-curl -fsSLO https://github.com/hlpclg/singbox-sub-manager/releases/download/v0.10.2/bootstrap-node.sh
+curl -fsSLO https://github.com/hlpclg/singbox-sub-manager/releases/download/v0.11.0/bootstrap-node.sh
 sudo bash bootstrap-node.sh
 ```
 
 脚本安装校验 `proxyctl` 后会自动进入菜单；也可直接执行带参命令：
 
 ```bash
+# VLESS Reality 节点（默认）
 sudo proxyctl node service install --name 'My-Reality' --server '节点公网IP' --port 443 --sni 'www.microsoft.com'
+
+# 独立 Hysteria2 节点（UDP + 自签 TLS 证书）
+sudo proxyctl node service install --type hysteria2 --name 'My-Hy2' --server '节点公网IP' --port 443 --sni 'hy2.example.com'
 ```
 
 安装成功后，终端 stdout 会输出一条可直接粘贴的推荐注册命令。
+
+> 同机部署提示：若服务器数量有限，也可以在订阅中心本机部署非 80/443 端口的 VLESS Reality 服务（TCP 80/443 由订阅中心 Caddy 独占）：通过 `sudo proxyctl node` 交互菜单安装时默认端口为 `8443`；通过 CLI 执行 `sudo proxyctl node service install` 时默认 `--port` 仍为 `443`，同机部署须显式指定非 80/443 端口（例如 `--port 8443`）。若本机存在历史 80/443 Reality 实例，订阅中心上禁止直接 `reinstall`，须先 `uninstall --purge` 后改用非 80/443 端口重新安装。安装后可直接在订阅中心本机执行输出的注册命令。
 
 ### 第三步：在订阅中心粘贴推荐命令
 
@@ -181,7 +179,7 @@ sudo proxyctl node
 节点机升级 `proxyctl` 只有这一个入口，**不要**在节点机上运行 `install-proxy.sh update`。先下载目标版本 Release 里的 `bootstrap-node.sh`（脚本内置的版本就是目标版本），再升级：
 
 ```bash
-curl -fsSLO https://github.com/hlpclg/singbox-sub-manager/releases/download/v0.10.2/bootstrap-node.sh
+curl -fsSLO https://github.com/hlpclg/singbox-sub-manager/releases/download/v0.11.0/bootstrap-node.sh
 ```
 
 ```bash
@@ -210,23 +208,27 @@ proxyctl health --json
 proxyctl health --domain sub.example.com
 ```
 
-### 检查项（共 15 项）
+### 检查项（按本机组件动态编排）
 
-1. **sing-box service**：systemd 服务 active 状态
-2. **caddy service**：systemd 服务 active 状态
-3. **UDP 443**：本地端口监听状态
-4. **TCP 443**：本地 Loopback 建连验证
-5. **TCP 80**：本地 Loopback 建连验证
-6. **sing-box config**：配置文件合法性校验
-7. **caddy config**：Caddyfile 合法性校验
-8. **subscription token**：验证 token 文件与格式
-9. **clash.yaml**：验证生成订阅文件可读且非空
-10. **sr.txt**：验证生成订阅文件可读且非空
-11. **clash subscription**：通过本机 Loopback HTTPS 访问订阅，要求 HTTP 200
-12. **TLS certificate**：验证 SNI/主机名匹配及证书有效性
-13. **TLS expiry**：证书过期预警（少于 14 天则 WARN）
-14. **DNS**：解析当前配置域名，要求至少返回一个 IP
-15. **disk space**：检查订阅根目录所在分区空间（少于 500 MB 则 WARN）
+- **订阅中心组件（`role != StatusNo`）**：
+  1. **role.center**（仅在 `StatusUncertain` 时输出 `FAIL`，逐项列出缺失/损坏项）
+  2. **caddy service**（`service.caddy`）：systemd 服务 active 状态
+  3. **TCP 443**（`port.tcp443`）：本地 Loopback 建连验证
+  4. **TCP 80**（`port.tcp80`）：本地 Loopback 建连验证
+  5. **caddy config**（`config.caddy`）：Caddyfile 合法性校验
+  6. **subscription token**（`subscription.token`）：验证 token 文件与格式
+  7. **caddy HTTPS health**（`https.caddy`）：通过本机 `127.0.0.1:443` 探测 `/.well-known/proxyctl-health`，要求 HTTP 200 且正文为 `ok`
+  8. **clash.yaml**（`subscription.clash`）：验证生成订阅文件可读且非空（空中心首发前返回 `WARN` + `code: "uninitialized_subscription"`）
+  9. **sr.txt**（`subscription.sr`）：验证生成订阅文件可读且非空（空中心首发前返回 `WARN` + `code: "uninitialized_subscription"`）
+  10. **clash subscription**（`http.subscription`）：通过本机 Loopback HTTPS 访问订阅，要求 HTTP 200（空中心首发前 404 返回 `WARN` + `code: "uninitialized_subscription"`）
+  11. **TLS certificate**（`tls.certificate`）：验证 SNI/主机名匹配及证书有效性
+  12. **TLS expiry**（`tls.expiry`）：证书过期预警（少于 14 天则 WARN）
+  13. **DNS**（`dns.resolve`）：解析当前配置域名，要求至少返回一个 IP
+  14. **disk space**（`disk.space`）：检查订阅根目录所在分区空间（少于 500 MB 则 WARN）
+- **独立 Reality 实例（非 `NotInstalled` 时追加）**：
+  - `Installed`：`service.reality`、`port.reality`、`config.reality`；
+  - `Inconsistent` / `UnfinishedTxn`：`instance.reality`（`FAIL`）；
+  - 纯节点机（`role == StatusNo`）跳过订阅中心检查并保留 `disk.space`。
 
 ### 状态与退出码
 
@@ -246,13 +248,13 @@ proxyctl health --domain sub.example.com
 
 ### 远程节点探测说明
 
-`proxyctl monitor` 每轮执行本机健康检查；首次运行及距离上次远程检查达到 30 分钟时，会对 `nodes.conf` 中启用的 Hysteria2 节点执行有界远程探测。远程探测结果失败只进入报告，不会触发本机服务重启；节点配置加载或探测执行错误返回退出码 3，但仍保留已完成的本机状态更新。
+`proxyctl monitor` 每轮执行本机健康检查；首次运行及距离上次远程检查达到 30 分钟时，按优先级解析 `sing-box` 运行时（先本机有效 Reality manifest 私有 `sing-box`，再 `PATH` 中的 `sing-box`）对启用节点执行有界远程探测。纯订阅中心本机无可用 `sing-box` 时，`monitor` 跳过远程探测并记录 `remote_probe_skipped: "no_singbox_runtime"`（不影响退出码），`proxyctl health --remote` 输出 `WARN`（`code: "remote_probe_runtime_missing"`）。
 
 `monitor` 不接受 `--remote` 或节点路径参数；远程检查由安装配置中的 `nodes.conf` 自动加载并按 30 分钟节流。需要临时指定节点文件或只运行远程检查时，使用 `proxyctl health --remote --nodes <path>`。
 
 ### 自动监控与恢复
 
-安装脚本会启用 `proxyctl-monitor.timer`，按 5 分钟周期执行一次 `proxyctl monitor`。只有本机触发检查连续失败达到阈值、配置校验通过且端口归属明确时，才会重启对应的 `sing-box` 或 `caddy` 服务；每次尝试进入 30 分钟冷却。
+安装脚本会启用 `proxyctl-monitor.timer`，按 5 分钟周期执行一次 `proxyctl monitor`。按本机实际组件动态编排受管服务（订阅中心监控 `caddy`，已安装独立 Reality 监控 `proxyctl-reality`）：只有触发检查连续失败达到阈值、持锁复查状态有效、配置校验通过且端口归属明确时才会重启对应服务；每次尝试进入 30 分钟冷却。`proxyctl-reality` 拿不到 `L3`、状态变更或端口归属预检失败时跳过本轮重启，不写恢复标记、冷却或递增失败计数。
 
 管理员控制命令：
 
@@ -268,7 +270,7 @@ proxyctl monitor status
 
 ## 备份与恢复（proxyctl backup / restore）
 
-`proxyctl backup` 把单机全部持久化状态打包成一个可校验的 `.tar.gz` 归档：`/etc/singbox-sub-manager/` 整棵配置树、`/etc/sing-box/config.json`、`/etc/caddy/Caddyfile`、订阅 token、monitor 状态与暂停标记。不存在的路径记入归档清单的“跳过”而不是报错。
+`proxyctl backup` 把纯订阅中心持久化状态打包成一个可校验的 `.tar.gz` 归档：`/etc/singbox-sub-manager/` 整棵配置树、`/etc/caddy/Caddyfile`、订阅 token、monitor 状态与暂停标记（不再归档旧版 `/etc/sing-box/config.json`，也不触碰独立 Reality 实例资产）。不存在的路径记入归档清单的“跳过”而不是报错。
 
 自 v0.10.0 起，`backup` 创建归档前会先获取与 `restore`、`monitor` 相同的恢复锁（v0.9 及更早版本不加锁）；这样打包时读到的状态与 `restore`/`monitor` 不会互相踩踏，但也意味着 `monitor` 一轮运行超过 30 秒时，`backup` 会等到锁释放或报错退出，不会静默用不一致的状态打包。
 
@@ -303,13 +305,13 @@ sudo proxyctl restore /var/lib/singbox-sub-manager/backups/backup-20260909T10000
 sudo proxyctl restore /path/backup.tar.gz --no-restart
 ```
 
-恢复流程是一个事务：先获取与 monitor 相同的恢复锁，再校验归档（校验和、路径安全、清单与内容一致），创建“恢复前映像”（逐字节记录每个目标文件的内容、权限和属主），然后写入。归档校验在任何写入之前完成，校验不通过时不会改动任何文件。归档中命中 `sing-box`/`caddy` 配置的路径会触发对应服务重启并复用 monitor 的健康复检口径。
+恢复流程是一个事务：先获取与 monitor 相同的恢复锁，再校验归档（校验和、路径安全、清单与内容一致，以及纯订阅中心三项规则：不得含旧版 `etc/sing-box/config.json`、必须含 `"mode": "center"` 的 `install.json`、必须含 `/.well-known/proxyctl-health` 的 `Caddyfile`，不满足任一项即返回退出码 3 且零写入），创建“恢复前映像”（逐字节记录每个目标文件的内容、权限和属主），然后写入。归档中命中 `caddy` 配置的路径会触发 `caddy` 服务重启并复用 monitor 的健康复检口径。
 
 复检失败时会自动回滚：按恢复前映像逐字节还原原文件的内容、权限和属主，并删除本次新建的文件，然后再次重启复检。回滚成功退出码为 4；回滚本身失败退出码为 5，此时命令会列出处于不确定状态的路径并保留映像目录供人工恢复。
 
 monitor 正在运行并持有恢复锁时，`restore` 会在有界等待后明确报错，提示稍后重试或先执行 `proxyctl monitor pause`，不会无限等待，也不会绕过锁。
 
-自 v0.10.0 起，`restore` 在恢复锁之后还会额外获取 Reality 节点锁（同样有界等待），并在持锁期间复查：若本机存在任何 Reality 节点实例的痕迹（`proxyctl node service ...` 安装的资产、未完成事务或墓碑），或存在遗留的订阅发布事务，`restore` 会拒绝执行并返回失败，不做任何修改。这是为了避免恢复流程覆盖一台本应是 Reality 节点、而不是订阅中心的主机；同样地，`install-proxy.sh` 的 `install`/`update`/`rollback` 也会做同样的检查。
+`restore` 持锁遵循 `L1 -> L2 -> L3`（`--dry-run` 保持只读不取锁），并在持锁后无条件执行发布事务保护（若存在 `/var/lib/singbox-sub-manager/publish` 或墓碑即拒绝并返回 1，提示先运行 `proxyctl node publish --recover`，即使本机无 Reality 实例），再按本机 Reality 实例状态判定：若存在未完成 Reality 事务/墓碑、不一致残缺资产，或监听端口为 `80`/`443`（或不可读）的实例，一律拒绝不做修改；合法的非 80/443 Reality 实例允许共存。`install-proxy.sh install` 执行同样的发布事务保护与按状态/端口反向守卫；`install-proxy.sh update` 与 `rollback` 则要求订阅中心角色为有效（纯节点机或不确定角色拒绝）且无遗留发布事务。
 
 ### 恢复对 monitor 的影响
 
@@ -321,15 +323,13 @@ monitor 正在运行并持有恢复锁时，`restore` 会在有界等待后明�
 
 `restore` 不会自行启动或恢复 monitor，命令输出会明确说明本次恢复对 monitor 的影响。
 
-### 锁的适用范围（已知限制）
+### 锁顺序与并发保护
 
-`backup`、`restore`、`monitor` 与合并多个节点用的 `merge-nodes.sh` 共用同一套锁，彼此互斥；但这**不是**全局串行保证，以下几种旧路径仍可能与它们并发写入，本版本不解决：
+所有写路径统一遵循 `L1`（安装/共享 `proxyctl` 与默认 `nodes.conf`）→ `L2`（恢复/监控/订阅输出）→ `L3`（Reality 实例）的固定锁序：
 
-- `install-proxy.sh` 在只持有安装锁、还未持有恢复锁的窗口内调用 `proxyctl merge` 写订阅文件，可能与 `monitor`、`backup`、`restore` 并发。
-- 用户手动执行的 `proxyctl merge` / `subscription build` 不加锁。
-- 写默认 `nodes.conf` 的兼容模式 CRUD（`node add/edit/...`，见上文）只取安装锁，独立执行的 `restore` 只取恢复锁和 Reality 节点锁；两者理论上可能同时写 `nodes.conf`，这是已知的旧竞争，本版本未收紧。
-
-因此“发布相关操作与 backup/restore/monitor 串行”只对 `proxyctl node publish`、带 `--publish` 的变更（都持有安装锁和恢复锁）和 `merge-nodes.sh` 成立；默认 CRUD 只取安装锁，只与它们互斥、不与 `monitor` 争用恢复锁。这些都不能理解为整个工具链的全局互斥，所以把 `proxyctl node publish` 作为标准发布入口。
+- `install-proxy.sh install`、`merge-nodes.sh`、写入正式订阅根（`/var/www/proxy-sub`）的 `proxyctl merge` / `subscription build`、`proxyctl node publish` 及带 `--publish` 的变更均持 `L1 -> L2`（父子脚本通过内核级继承 fd 交接锁，调用确认旧版时自动关闭子进程锁 fd）；写入非正式临时目录的 `merge` / `subscription build` 保持不加锁以便离线使用。
+- 独立执行的 `proxyctl restore` 持 `L1 -> L2 -> L3`，与 `install-proxy.sh`、默认 `nodes.conf` CRUD、`backup`、`monitor`、发布与 Reality 服务操作串行。
+- 写默认 `nodes.conf` 的兼容模式 CRUD 持 `L1`，与 `install-proxy.sh`、`restore`、发布操作串行，并在订阅中心上允许与非 80/443 Reality 共存。
 
 ### 退出码
 
@@ -360,14 +360,15 @@ sudo ./install-proxy.sh rollback --to backup-20260909T100000Z.tar.gz
 
 `update` 的顺序是固定的，每一步失败都不会让系统停在半生效状态：
 
-1. 查询最新 Release tag，并探测当前 `proxyctl` 是否支持 `backup`/`restore`。
-2. 支持时用**当前**二进制创建本次升级专用的配置快照；不支持（v0.6 及更早）时明确提示这是「仅二进制升级」，不会调用旧版没有的子命令，失败时也只能回滚二进制。
+1. 校验本机已迁移为纯订阅中心（`install.json` 含 `"mode": "center"`、Caddyfile 含有效 `/.well-known/proxyctl-health` 路由，且无旧版 `sing-box` 配置/unit），查询最新 Release tag 并校验目标版本 `>= v0.11.0`，探测当前 `proxyctl` 是否支持 `backup`/`restore`。
+2. 支持时用**当前**二进制创建本次升级专用的配置快照，并在覆盖线上二进制前分别用当前二进制和候选二进制执行 `restore --dry-run <snapshot>` 校验快照可恢复（任一校验失败立即中止，线上不动）；不支持（v0.6 及更早）时明确提示这是「仅二进制升级」。
 3. 把当前二进制和 `.sha256` 复制（不是移动）到升级会话目录，并记录各自的 SHA-256。线上文件全程保持可用。
-4. 下载对应架构的二进制，用 Release 的 `checksums.txt` 校验。校验或下载失败时线上二进制和校验文件原样不动。
-5. 会话元数据落盘之后，才用同目录临时文件原子替换线上的二进制（`0755`）和校验文件（`0644`）。
-6. 用**新**二进制执行 `proxyctl health --json`，只有退出码 0 算成功。
+4. 下载对应架构的二进制，用 Release 的 `checksums.txt` 校验并验证候选二进制实际版本 `>= v0.11.0`。校验或下载失败时线上二进制和校验文件原样不动。
+5. 若本机存在 Reality 或独立 Hysteria2 实例资产，按 `L3 -> L4` 采集基线指纹、反序释放后，在 15 秒硬超时隔离进程组中用候选二进制分别执行只读 `node service show`（Reality）与 `node service show --type hysteria2`（Hysteria2）兼容检查，重取 `L3 -> L4` 复核角色、事务状态与资产指纹未变化；任一失败即中止且不覆盖线上二进制。
+6. 会话元数据落盘且兼容检查通过之后，才在持 `L3` 下用同目录临时文件原子替换线上的二进制（`0755`）和校验文件（`0644`），随后释放 `L3`。
+7. 用**新**二进制执行 `proxyctl health --json`：退出码 `0` 直接通过；退出码 `2` 仅当 `checks` 非空且全部非 `pass` 项均为 `status == "warn"` 且 `code == "uninitialized_subscription"`（空中心首发前状态）时放行；其他任何告警、失败、空/非法 JSON 或超时一律触发自动回滚。
 
-健康检查失败时自动回滚：先用仍在位的新二进制把配置恢复到升级前快照（这样即使旧版本没有 `restore` 也能完成配置回滚），再校验暂存副本的 SHA-256 并原子恢复旧二进制和旧校验文件。暂存副本校验不通过时拒绝回滚并要求人工介入，不会把损坏的文件写上去。
+健康检查失败时自动回滚：确保未持 `L3`（仅持 `L1`），先用仍在位的新二进制把配置恢复到升级前快照（支持 `--l1-fd=9` 继承锁交接）；**若 `restore` 返回非 0（拒绝、失败、超时或中断），立即以退出码 5 中止并保留会话，严禁回退二进制**；仅当配置恢复成功后，才校验暂存副本与 Reality 资产基线指纹并原子恢复旧二进制和旧校验文件。暂存副本校验不通过或资产变化时同样拒绝回滚并以退出码 5 要求人工介入。
 
 升级会话保存在 `/var/lib/singbox-sub-manager/updates/<时间戳>/`，目录权限 `0700`，内部文件 `0600`。成功升级后保留最近一个成功会话，供之后手动 `rollback`；只有下一次成功升级才会清理更旧的成功会话。失败的会话一律保留，不自动删除。
 
@@ -379,7 +380,7 @@ sudo ./install-proxy.sh rollback --to backup-20260909T100000Z.tar.gz
 
 重跑安装脚本会把 proxyctl 拉回安装脚本内置的 `PROXYCTL_VERSION`：`update` 之后如果再执行 `sudo ./install-proxy.sh <domain>`，二进制会被重置为安装脚本固定的版本。升级后需要重跑安装时，用 `sudo PROXYCTL_VERSION=<tag> ./install-proxy.sh <domain>` 指定当前版本。
 
-`rollback` 不带参数时使用最近一次会话：先恢复配置（如果该会话有快照），再校验并恢复二进制对。会话里只有配置快照而没有暂存二进制时，会明确告诉你「二进制未变更」。找不到任何会话或归档时报错退出，不会静默无操作。
+`rollback` 不带参数时使用最近一次完整会话，按严格 5 步执行：① 持 `L1` 校验发布事务保护与订阅中心角色为有效；② 先于任何写操作和 `show` 校验暂存旧二进制与 `.sha256` 均为普通文件、哈希互验且与 `session.meta` 一致，纯订阅中心上同时校验目标版本 `>= v0.11.0`（拒绝降级到旧版二进制）；③ 若存在 Reality 资产，对回滚目标候选二进制执行只读 `node service show` 兼容门禁并记录基线指纹，随后释放 `L3`；④ 按 `session.meta` 的 `config_snapshot` 字段恢复配置（缺字段或快照文件缺失/非普通文件直接退出 1；显式为空值则告警跳过；`restore` 返回非 0 立即中止且严禁替换二进制）；⑤ 重取 `L3` 复查角色、事务与资产指纹一致后再原子替换二进制与 `.sha256`。`rollback --to <archive>` 仅恢复指定配置归档，不替换二进制、不读取 `session.meta`。找不到任何会话或归档时报错退出，不会静默无操作。
 
 历史版本的特定升级说明与降级避坑提示见 [docs/upgrade.md](docs/upgrade.md)。
 
@@ -415,28 +416,18 @@ singbox-sub-manager/
 
 ## 主要文件位置
 
-### sing-box
-
-```text
-/usr/local/bin/sing-box
-/etc/sing-box/config.json
-/etc/singbox-sub-manager/certs/server.crt
-/etc/singbox-sub-manager/certs/server.key
-/etc/systemd/system/sing-box.service
-```
-
 ### Caddy
 
 ```text
 /etc/caddy/Caddyfile
 ```
 
-### 状态和密钥
+### 订阅中心状态和配置
 
 ```text
-/var/lib/singbox-sub-manager/token
-/etc/singbox-sub-manager/config.env
+/etc/singbox-sub-manager/install.json
 /etc/singbox-sub-manager/nodes.conf
+/var/lib/singbox-sub-manager/token
 /var/log/singbox-sub-manager/installer.log
 /var/lib/singbox-sub-manager/backups/            # proxyctl backup 生成的归档（0700）
 /var/lib/singbox-sub-manager/restore-snapshots/  # 恢复前映像，事务结束后自动清理
@@ -455,28 +446,25 @@ singbox-sub-manager/
 查看服务状态：
 
 ```bash
-sudo systemctl status sing-box --no-pager
 sudo systemctl status caddy --no-pager
+sudo systemctl status proxyctl-monitor.timer --no-pager
 ```
 
 重启服务：
 
 ```bash
-sudo systemctl restart sing-box
 sudo systemctl restart caddy
 ```
 
 查看日志：
 
 ```bash
-sudo journalctl -u sing-box -n 100 --no-pager
 sudo journalctl -u caddy -n 100 --no-pager
 ```
 
 实时查看日志：
 
 ```bash
-sudo journalctl -u sing-box -f
 sudo journalctl -u caddy -f
 ```
 
@@ -489,14 +477,6 @@ sudo ss -lntp | grep ':443'
 ```
 
 正常情况下 TCP 443 应由 Caddy 占用。
-
-检查 UDP 443：
-
-```bash
-sudo ss -lnup | grep ':443'
-```
-
-正常情况下 UDP 443 应由 sing-box 占用。
 
 如果 TCP 443 被 Xray 占用：
 
@@ -527,7 +507,7 @@ curl https://sub.example.com/<token>/clash.yaml
 
 ## 更新
 
-订阅中心升级用 `install-proxy.sh update` / `rollback`（见上文“升级与回滚”和 [docs/upgrade.md](docs/upgrade.md)）；节点机升级用 `bootstrap-node.sh --upgrade`。重新运行安装脚本会保留订阅 token 和密钥，但会重新生成 sing-box、Caddy 与订阅文件；手工修改过的 `clash.yaml` 会被覆盖。
+订阅中心升级用 `install-proxy.sh update` / `rollback`（见上文“升级与回滚”和 [docs/upgrade.md](docs/upgrade.md)）；节点机升级用 `bootstrap-node.sh --upgrade`。重新运行安装脚本会保留订阅 token 和 `nodes.conf`，并刷新 Caddyfile 与 `install.json`；手工修改过的 `clash.yaml` 在有启用节点时会被重新渲染覆盖。
 
 ## 常见问题
 
@@ -690,10 +670,9 @@ google.com
 
 安装脚本会访问以下公开服务：
 
-- GitHub Releases：下载 sing-box
+- GitHub Releases：下载 `proxyctl`（以及节点机安装独立代理时下载 `sing-box`）
 - Caddy 官方软件源：安装 Caddy
 - Let's Encrypt：签发 HTTPS 证书
-- 公网 IP 查询服务：获取服务器公网 IP
 - MetaCubeX GitHub 仓库：客户端下载规则集
 
 用户应自行审查脚本后再运行。

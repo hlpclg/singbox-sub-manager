@@ -34,6 +34,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hlpclg/singbox-sub-manager/internal/hy2node"
 	"github.com/hlpclg/singbox-sub-manager/internal/nodes"
 	"github.com/hlpclg/singbox-sub-manager/internal/realitynode"
 	"github.com/hlpclg/singbox-sub-manager/internal/role"
@@ -44,14 +45,17 @@ import (
 // dispatch into the business commands. Production wires the real ones; tests
 // replace newNodeMenuEnv wholesale so no terminal, root or host is needed.
 type nodeMenuEnv struct {
-	stdin          io.Reader
-	stdinIsTTY     func() bool
-	stdoutIsTTY    func(stdout io.Writer) bool
-	geteuid        func() int
-	detectRole     func() role.Result
-	instanceState  func() realitynode.DetectResult
-	publishPending func() bool
-	publicIPv4     func(ctx context.Context) (string, error)
+	stdin           io.Reader
+	stdinIsTTY      func() bool
+	stdoutIsTTY     func(stdout io.Writer) bool
+	geteuid         func() int
+	detectRole      func() role.Result
+	instanceState   func() realitynode.DetectResult
+	instancePort    func() (int, error)
+	hy2State        func() hy2node.DetectResult
+	hy2CanReinstall func() bool
+	publishPending  func() bool
+	publicIPv4      func(ctx context.Context) (string, error)
 	// dispatch runs a `proxyctl node` command (args exclude the leading
 	// "node"): the same entry point the command line uses.
 	dispatch func(args []string, stdout, stderr io.Writer) int
@@ -84,6 +88,15 @@ func productionNodeMenuEnv() nodeMenuEnv {
 		},
 		instanceState: func() realitynode.DetectResult {
 			return realitynode.DetectInstanceState(lock.realityFS, lock.realityRoots)
+		},
+		instancePort: func() (int, error) {
+			return readTrustedRealityListenPort(lock.realityRoots, lock.realityFS)
+		},
+		hy2State: func() hy2node.DetectResult {
+			return hy2node.DetectInstanceState(lock.hy2FS, lock.hy2Roots)
+		},
+		hy2CanReinstall: func() bool {
+			return hy2node.CanReinstall(lock.hy2FS, lock.hy2Roots)
 		},
 		publishPending: func() bool {
 			return publishAreaPresent(lock.publishTxnDir, lock.publishTombGlob)
@@ -165,16 +178,34 @@ func cmdNodeMenu(stdout, stderr io.Writer) int {
 		return 1
 	}
 	s := &menuSession{env: env, in: bufio.NewReader(env.stdin), out: stdout, errw: stderr}
-	s.st = menuState{role: env.detectRole(), inst: env.instanceState(), publishPending: env.publishPending()}
+	hy2Res := hy2node.DetectResult{Status: hy2node.StatusNotInstalled}
+	if env.hy2State != nil {
+		hy2Res = env.hy2State()
+	}
+	hy2CanRe := hy2Res.Status == hy2node.StatusInstalled || hy2Res.Status == hy2node.StatusUninstalledKeepIdentity
+	if env.hy2CanReinstall != nil {
+		hy2CanRe = env.hy2CanReinstall()
+	}
+	st := menuState{role: env.detectRole(), inst: env.instanceState(), hy2: hy2Res, hy2CanReinstall: hy2CanRe, publishPending: env.publishPending()}
+	if st.inst.Status == realitynode.StatusInstalled || st.inst.Status == realitynode.StatusUninstalledKeepIdentity {
+		if env.instancePort != nil {
+			st.instPort, st.instPortErr = env.instancePort()
+		}
+	}
+	s.st = st
 	return s.mainMenu()
 }
 
 // --- host state shown by the menu ---
 
 type menuState struct {
-	role           role.Result
-	inst           realitynode.DetectResult
-	publishPending bool
+	role            role.Result
+	inst            realitynode.DetectResult
+	instPort        int
+	instPortErr     error
+	hy2             hy2node.DetectResult
+	hy2CanReinstall bool
+	publishPending  bool
 }
 
 func roleText(r role.Result) string {
@@ -255,17 +286,106 @@ func (st menuState) reasonInstall() string {
 	if r := st.instanceReason(realitynode.StatusNotInstalled); r != "" {
 		return r
 	}
-	return st.roleReason(role.StatusNo)
+	if st.role.Status == role.StatusUncertain {
+		return st.roleReason(role.StatusNo)
+	}
+	return ""
 }
 
 func (st menuState) reasonReinstall() string {
 	if r := st.instanceReason(installedOrKept...); r != "" {
 		return r
 	}
-	return st.roleReason(role.StatusNo)
+	if st.role.Status == role.StatusUncertain {
+		return st.roleReason(role.StatusNo)
+	}
+	if st.role.Status == role.StatusYes {
+		if st.instPortErr != nil {
+			return "无法读取实例监听端口，禁止在订阅中心重装"
+		}
+		if st.instPort == 80 || st.instPort == 443 {
+			return fmt.Sprintf("现有实例使用端口 %d（与订阅中心 TCP 80/443 冲突），请先彻底清除后改用非 80/443 端口重装", st.instPort)
+		}
+	}
+	return ""
 }
 
 func (st menuState) reasonUninstall() string { return st.instanceReason(installedOrKept...) }
+
+func hy2Text(d hy2node.DetectResult) string {
+	switch d.Status {
+	case hy2node.StatusUnfinishedTxn:
+		return "未完成事务"
+	case hy2node.StatusNotInstalled:
+		return "未安装"
+	case hy2node.StatusInstalled:
+		return "已安装"
+	case hy2node.StatusUninstalledKeepIdentity:
+		return "已卸载但保留身份"
+	}
+	if len(d.Reasons) > 0 {
+		return "不一致(" + strings.Join(d.Reasons, "; ") + ")"
+	}
+	return "不一致"
+}
+
+func (st menuState) hy2Reason(allowed ...hy2node.InstanceStatus) string {
+	for _, a := range allowed {
+		if st.hy2.Status == a {
+			return ""
+		}
+	}
+	switch st.hy2.Status {
+	case hy2node.StatusUnfinishedTxn:
+		return "存在未完成的 Hysteria2 事务"
+	case hy2node.StatusNotInstalled:
+		return "未安装"
+	case hy2node.StatusInstalled:
+		return "已安装，请使用幂等重装"
+	case hy2node.StatusUninstalledKeepIdentity:
+		return "已卸载但保留身份，请使用幂等重装恢复"
+	}
+	if len(st.hy2.Reasons) > 0 {
+		return "实例状态不一致：" + strings.Join(st.hy2.Reasons, "; ")
+	}
+	return "实例状态不一致"
+}
+
+var hy2InstalledOrKept = []hy2node.InstanceStatus{hy2node.StatusInstalled, hy2node.StatusUninstalledKeepIdentity}
+
+func (st menuState) reasonHy2Install() string {
+	if r := st.hy2Reason(hy2node.StatusNotInstalled); r != "" {
+		return r
+	}
+	if st.role.Status == role.StatusUncertain {
+		return st.roleReason(role.StatusNo)
+	}
+	return ""
+}
+
+func (st menuState) reasonHy2Reinstall() string {
+	if !st.hy2CanReinstall {
+		if r := st.hy2Reason(hy2InstalledOrKept...); r != "" {
+			return r
+		}
+	}
+	if st.role.Status == role.StatusUncertain {
+		return st.roleReason(role.StatusNo)
+	}
+	return ""
+}
+
+func (st menuState) reasonHy2Uninstall() string { return st.hy2Reason(hy2InstalledOrKept...) }
+
+func (st menuState) reasonAny(r1, r2 string) string {
+	if r1 == "" || r2 == "" {
+		return ""
+	}
+	if r1 == r2 {
+		return r1
+	}
+	return "Reality：" + r1 + "；Hysteria2：" + r2
+}
 
 func (st menuState) reasonCenter() string {
 	if r := st.roleReason(role.StatusYes); r != "" {
@@ -395,10 +515,10 @@ type menuItem struct {
 func (s *menuSession) items() []menuItem {
 	st := s.st
 	return []menuItem{
-		{1, "安装 VLESS Reality 服务", st.reasonInstall(), s.installFlow},
+		{1, "安装代理服务（VLESS Reality / Hysteria2）", st.reasonAny(st.reasonInstall(), st.reasonHy2Install()), s.installFlow},
 		{2, "显示注册命令", "", s.showFlow},
-		{3, "幂等重装", st.reasonReinstall(), s.reinstallFlow},
-		{4, "卸载", st.reasonUninstall(), s.uninstallFlow},
+		{3, "幂等重装", st.reasonAny(st.reasonReinstall(), st.reasonHy2Reinstall()), s.reinstallFlow},
+		{4, "卸载", st.reasonAny(st.reasonUninstall(), st.reasonHy2Uninstall()), s.uninstallFlow},
 		{5, "添加远程节点", st.reasonCenter(), s.addNodeFlow},
 		{6, "管理节点（列表 → edit / enable / disable / remove）", st.reasonCenter(), s.manageFlow},
 		{7, "重新发布订阅", st.reasonCenter(), s.republishFlow},
@@ -407,11 +527,15 @@ func (s *menuSession) items() []menuItem {
 
 func (s *menuSession) mainMenu() int {
 	s.printf("sudo proxyctl node\n")
-	s.printf("主机角色：订阅中心=%s；Reality 代理服务=%s\n", roleText(s.st.role), instanceText(s.st.inst))
+	s.printf("主机角色：订阅中心=%s；Reality=%s；Hysteria2=%s\n",
+		roleText(s.st.role), instanceText(s.st.inst), hy2Text(s.st.hy2))
 	// Spec §4.4: an unfinished transaction is announced under the role line
 	// with its recover command; the menu itself has no recovery item.
 	if s.st.inst.Status == realitynode.StatusUnfinishedTxn {
 		s.printf("未完成的事务，请执行：sudo proxyctl node service recover\n")
+	}
+	if s.st.hy2.Status == hy2node.StatusUnfinishedTxn {
+		s.printf("未完成的 Hysteria2 事务，请执行：sudo proxyctl node service recover --type hysteria2\n")
 	}
 	if s.st.publishPending {
 		s.printf("未完成的发布事务，请执行：sudo proxyctl node publish --recover\n")
@@ -498,7 +622,47 @@ func (s *menuSession) confirmRun(c *menuCmd, defaultYes bool) int {
 
 // --- node service flows ---
 
+func (s *menuSession) askProtocol(action, realityReason, hy2Reason string) (string, error) {
+	opts := []struct {
+		n      int
+		proto  string
+		label  string
+		reason string
+	}{
+		{1, "vless-reality", "VLESS Reality", realityReason},
+		{2, "hysteria2", "Hysteria2", hy2Reason},
+	}
+	s.printf("\n选择%s的协议：\n", action)
+	for _, o := range opts {
+		if o.reason != "" {
+			s.printf("  %d) %s（不可用：%s）\n", o.n, o.label, o.reason)
+		} else {
+			s.printf("  %d) %s\n", o.n, o.label)
+		}
+	}
+	s.printf("  0) 返回\n")
+	for {
+		c, err := s.askChoice("请选择 [0-2]: ", 2)
+		if err != nil {
+			return "", err
+		}
+		o := opts[c-1]
+		if o.reason != "" {
+			s.printf("该协议不可用：%s\n", o.reason)
+			continue
+		}
+		return o.proto, nil
+	}
+}
+
 func (s *menuSession) installFlow() int {
+	proto, err := s.askProtocol("安装", s.st.reasonInstall(), s.st.reasonHy2Install())
+	if err != nil {
+		return s.cancelled()
+	}
+	if proto == "hysteria2" {
+		return s.hy2InstallFlow()
+	}
 	name, err := s.askRequired("节点名称（--name）", "")
 	if err != nil {
 		return s.cancelled()
@@ -518,7 +682,11 @@ func (s *menuSession) installFlow() int {
 	if err != nil {
 		return s.cancelled()
 	}
-	portText, err := s.askRequired("监听端口（--port）", strconv.Itoa(realitynode.DefaultPort))
+	defaultPort := realitynode.DefaultPort
+	if s.st.role.Status == role.StatusYes {
+		defaultPort = 8443
+	}
+	portText, err := s.askRequired("监听端口（--port）", strconv.Itoa(defaultPort))
 	if err != nil {
 		return s.cancelled()
 	}
@@ -537,20 +705,45 @@ func (s *menuSession) installFlow() int {
 		fmt.Fprintln(s.errw, "error:", err)
 		return 2
 	}
+	if s.st.role.Status == role.StatusYes && (port == 80 || port == 443) {
+		fmt.Fprintf(s.errw, "error: port %d is reserved by the local subscription center (TCP 80/443); choose a different port (for example 8443)\n", port)
+		return 1
+	}
 	c := (&menuCmd{}).lit("service", "install").val("--name", name).val("--server", server).
 		val("--port", strconv.Itoa(port)).val("--sni", sni)
 	return s.confirmRun(c, false)
 }
 
 func (s *menuSession) showFlow() int {
+	proto, err := s.askProtocol("显示注册命令", "", "")
+	if err != nil {
+		return s.cancelled()
+	}
+	if proto == "hysteria2" {
+		return s.confirmRun((&menuCmd{}).lit("service", "show", "--type", "hysteria2"), true)
+	}
 	return s.confirmRun((&menuCmd{}).lit("service", "show"), true)
 }
 
 func (s *menuSession) reinstallFlow() int {
+	proto, err := s.askProtocol("幂等重装", s.st.reasonReinstall(), s.st.reasonHy2Reinstall())
+	if err != nil {
+		return s.cancelled()
+	}
+	if proto == "hysteria2" {
+		return s.confirmRun((&menuCmd{}).lit("service", "reinstall", "--type", "hysteria2"), false)
+	}
 	return s.confirmRun((&menuCmd{}).lit("service", "reinstall"), false)
 }
 
 func (s *menuSession) uninstallFlow() int {
+	proto, err := s.askProtocol("卸载", s.st.reasonUninstall(), s.st.reasonHy2Uninstall())
+	if err != nil {
+		return s.cancelled()
+	}
+	if proto == "hysteria2" {
+		return s.hy2UninstallFlow()
+	}
 	purge := true
 	if s.st.inst.Status == realitynode.StatusInstalled {
 		s.printf("\n卸载方式：\n")
@@ -580,6 +773,129 @@ func (s *menuSession) uninstallFlow() int {
 			c.val("--export-backup", path)
 		}
 	}
+	return s.confirmRun(c, false)
+}
+
+func (s *menuSession) hy2InstallFlow() int {
+	name, err := s.askRequired("节点名称（--name）", "")
+	if err != nil {
+		return s.cancelled()
+	}
+
+	s.printf("正在探测本机公网 IPv4（仅作默认值，请确认或修改）……\n")
+	ctx, cancel := context.WithTimeout(context.Background(), publicIPv4Wait)
+	ip, ipErr := s.env.publicIPv4(ctx)
+	cancel()
+	if ipErr != nil {
+		ip = ""
+		s.printf("未能探测到公网 IPv4（%v），请手动输入。\n", ipErr)
+	}
+	server, err := s.askRequired("服务端地址（--server）", ip)
+	if err != nil {
+		return s.cancelled()
+	}
+	portText, err := s.askRequired("监听端口（--port，UDP）", strconv.Itoa(hy2node.DefaultPort))
+	if err != nil {
+		return s.cancelled()
+	}
+	sni, err := s.askRequired("伪装域名（--sni）", hy2node.DefaultSNI)
+	if err != nil {
+		return s.cancelled()
+	}
+
+	port, convErr := strconv.Atoi(portText)
+	if convErr != nil {
+		fmt.Fprintln(s.errw, "error: --port must be an integer")
+		return 2
+	}
+	if err := hy2node.ValidateInstallParams(hy2node.InstallParams{Name: name, Server: server, Port: port, SNI: sni}); err != nil {
+		fmt.Fprintln(s.errw, "error:", err)
+		return 2
+	}
+	c := (&menuCmd{}).lit("service", "install", "--type", "hysteria2").val("--name", name).val("--server", server).
+		val("--port", strconv.Itoa(port)).val("--sni", sni)
+	return s.confirmRun(c, false)
+}
+
+func (s *menuSession) hy2UninstallFlow() int {
+	purge := true
+	if s.st.hy2.Status == hy2node.StatusInstalled {
+		s.printf("\n卸载方式：\n")
+		s.printf("  1) 卸载并保留身份（保留 secrets/instance/manifest，之后可用幂等重装恢复）\n")
+		s.printf("  2) 彻底清除（删除全部实例数据，包括密钥与证书，不可恢复）\n")
+		s.printf("  0) 返回\n")
+		choice, err := s.askChoice("请选择 [0-2]: ", 2)
+		if err != nil {
+			return s.cancelled()
+		}
+		purge = choice == 2
+	} else {
+		s.printf("\n当前为已卸载但保留身份，只能选择彻底清除（删除全部实例数据，不可恢复）。\n")
+	}
+	c := (&menuCmd{}).lit("service", "uninstall", "--type", "hysteria2")
+	if purge {
+		c.lit("--purge")
+		export, err := s.askYesNo("彻底清除前是否导出备份归档（归档含密钥，需自行妥善保管）？", false)
+		if err != nil {
+			return s.cancelled()
+		}
+		if export {
+			path, err := s.askRequired("归档保存路径（绝对路径，不能已存在）", "")
+			if err != nil {
+				return s.cancelled()
+			}
+			c.val("--export-backup", path)
+		}
+	}
+	return s.confirmRun(c, false)
+}
+
+func (s *menuSession) addHy2NodeFlow() int {
+	s.printf("\n添加远程 Hysteria2 节点（信息取自节点机上 `node service show --type hysteria2` 的输出）。\n")
+	name, err := s.askRequired("节点名称（--name）", "")
+	if err != nil {
+		return s.cancelled()
+	}
+	server, err := s.askRequired("服务端地址（--server）", "")
+	if err != nil {
+		return s.cancelled()
+	}
+	portText, err := s.askRequired("端口（--port）", strconv.Itoa(hy2node.DefaultPort))
+	if err != nil {
+		return s.cancelled()
+	}
+	sni, err := s.askRequired("SNI（--sni）", "")
+	if err != nil {
+		return s.cancelled()
+	}
+	password, err := s.askRequired("密码（--password）", "")
+	if err != nil {
+		return s.cancelled()
+	}
+	obfsPassword, err := s.askRequired("混淆密码（--obfs-password）", "")
+	if err != nil {
+		return s.cancelled()
+	}
+
+	port, convErr := strconv.Atoi(portText)
+	if convErr != nil {
+		fmt.Fprintln(s.errw, "error: --port must be an integer")
+		return 2
+	}
+	if err := RejectLeadingDash(name); err != nil {
+		fmt.Fprintln(s.errw, "error:", err)
+		return 2
+	}
+	node := nodes.Node{Name: name, Type: nodes.TypeHysteria2, Server: server, Port: port, SNI: sni,
+		Password: password, ObfsPassword: obfsPassword, Enabled: true}
+	if err := nodes.Validate(node); err != nil {
+		fmt.Fprintln(s.errw, "error:", err)
+		return 1
+	}
+	c := (&menuCmd{}).lit("add", "--publish", "--type", "hysteria2").
+		val("--server", server).val("--port", strconv.Itoa(port)).
+		val("--password", password).val("--obfs-password", obfsPassword).
+		val("--sni", sni).val("--name", name)
 	return s.confirmRun(c, false)
 }
 
@@ -618,6 +934,13 @@ func (s *menuSession) ensureSectioned() (code int, proceed bool) {
 func (s *menuSession) addNodeFlow() int {
 	if code, ok := s.ensureSectioned(); !ok {
 		return code
+	}
+	proto, err := s.askProtocol("添加远程节点", "", "")
+	if err != nil {
+		return s.cancelled()
+	}
+	if proto == "hysteria2" {
+		return s.addHy2NodeFlow()
 	}
 	s.printf("\n添加远程 VLESS Reality 节点（信息取自节点机上 `node service show` 的输出）。\n")
 	name, err := s.askRequired("节点名称（--name）", "")

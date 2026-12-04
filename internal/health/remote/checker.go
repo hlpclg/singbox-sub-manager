@@ -14,6 +14,7 @@ import (
 )
 
 var runSingbox = defaultRunSingbox
+var runSingboxBin = defaultRunSingboxWithBinary
 var testProxy = defaultTestProxy
 
 var getFreePort = defaultGetFreePort
@@ -41,7 +42,14 @@ func defaultGetFreePort() (int, error) {
 }
 
 func defaultRunSingbox(ctx context.Context, configPath string) (func(), error) {
-	cmd := exec.CommandContext(ctx, "sing-box", "run", "-c", configPath)
+	return defaultRunSingboxWithBinary(ctx, "sing-box", configPath)
+}
+
+func defaultRunSingboxWithBinary(ctx context.Context, binary, configPath string) (func(), error) {
+	if binary == "" {
+		binary = "sing-box"
+	}
+	cmd := exec.CommandContext(ctx, binary, "run", "-c", configPath)
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start sing-box: %w", err)
 	}
@@ -97,6 +105,10 @@ func defaultTestProxy(ctx context.Context, port int) error {
 }
 
 func CheckNode(ctx context.Context, n nodes.Node) error {
+	return CheckNodeWithBinary(ctx, n, "")
+}
+
+func CheckNodeWithBinary(ctx context.Context, n nodes.Node, singboxBin string) error {
 	port, err := getFreePort()
 	if err != nil {
 		return fmt.Errorf("get free port: %w", err)
@@ -119,7 +131,12 @@ func CheckNode(ctx context.Context, n nodes.Node) error {
 	}
 	tmpFile.Close()
 
-	cleanup, err := runSingbox(ctx, tmpFile.Name())
+	var cleanup func()
+	if singboxBin == "" {
+		cleanup, err = runSingbox(ctx, tmpFile.Name())
+	} else {
+		cleanup, err = runSingboxBin(ctx, singboxBin, tmpFile.Name())
+	}
 	if err != nil {
 		return err
 	}

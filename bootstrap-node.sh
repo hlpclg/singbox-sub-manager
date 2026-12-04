@@ -20,7 +20,7 @@ set -euo pipefail
 # Fixed for this script. Deliberately NOT overridable from the environment or
 # the command line: a bootstrap script installs exactly the release it was
 # published with.
-PROXYCTL_VERSION="v0.10.2"
+PROXYCTL_VERSION="v0.11.0"
 PROXYCTL_REPOSITORY="hlpclg/singbox-sub-manager"
 MIN_NODE_VERSION="v0.10.0"
 DOWNLOAD_TIMEOUT=120
@@ -48,6 +48,14 @@ REALITY_UNIT_FILE="${REALITY_UNIT_FILE:-/etc/systemd/system/proxyctl-reality.ser
 REALITY_BIN_DIR="${REALITY_BIN_DIR:-/usr/local/lib/proxyctl-reality}"
 REALITY_TXN_DIR="${REALITY_TXN_DIR:-/var/lib/proxyctl-reality-txn}"
 REALITY_TOMB_GLOB="${REALITY_TOMB_GLOB:-/var/lib/.proxyctl-reality-txn.tomb-*}"
+HY2_LOCK_FILE="${HY2_LOCK_FILE:-/run/lock/proxyctl-hysteria2.lock}"
+L4_WAIT="${L4_WAIT:-10}"
+HY2_STATE_DIR="${HY2_STATE_DIR:-/var/lib/proxyctl-hy2}"
+HY2_CONFIG_DIR="${HY2_CONFIG_DIR:-/etc/proxyctl-hy2}"
+HY2_UNIT_FILE="${HY2_UNIT_FILE:-/etc/systemd/system/proxyctl-hy2.service}"
+HY2_BIN_DIR="${HY2_BIN_DIR:-/usr/local/lib/proxyctl-hy2}"
+HY2_TXN_DIR="${HY2_TXN_DIR:-/var/lib/proxyctl-hy2-txn}"
+HY2_TOMB_GLOB="${HY2_TOMB_GLOB:-/var/lib/.proxyctl-hy2-txn.tomb-*}"
 PREVIOUS_DIR="${PREVIOUS_DIR:-/var/lib/proxyctl-bootstrap/previous}"
 
 ARGS=()
@@ -95,11 +103,19 @@ cleanup() {
   if [[ -n "$BG_PID" ]]; then
     # A child started in its own session/process group (the compatibility
     # check) is killed together with all its descendants, and reaped, before
-    # anything else (temp files, locks) is touched.
+    # anything else (temp files, locks) is touched. If setsid --wait forked a
+    # child into a new session (e.g. under job control), kill its PGID too.
     if [[ "$BG_GROUP" -eq 1 ]]; then
+      local cpgid
+      while IFS= read -r cpgid; do
+        cpgid="${cpgid//[[:space:]]/}"
+        if [[ -n "$cpgid" && "$cpgid" =~ ^[0-9]+$ ]]; then
+          kill -KILL -- "-$cpgid" 2>/dev/null || true
+        fi
+      done < <(ps -o pgid= --ppid "$BG_PID" 2>/dev/null || true)
       kill -KILL -- "-$BG_PID" 2>/dev/null || true
     fi
-    kill "$BG_PID" 2>/dev/null || true
+    kill -KILL "$BG_PID" 2>/dev/null || true
     wait "$BG_PID" 2>/dev/null || true
     BG_PID=""
     BG_GROUP=0
@@ -155,6 +171,16 @@ sha256_file() {
     sha256sum "$1" | awk '{print $1}'
   elif command -v shasum >/dev/null 2>&1; then
     shasum -a 256 "$1" | awk '{print $1}'
+  else
+    return 1
+  fi
+}
+
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
   else
     return 1
   fi
@@ -275,17 +301,32 @@ acquire_l3() {
   fi
 }
 
+# L4 (Hysteria2 instance lock, spec §4.2): fd 7, always taken after L3.
+acquire_l4() {
+  if ! exec 7>"$HY2_LOCK_FILE"; then
+    die "Cannot open the lock file $HY2_LOCK_FILE"
+  fi
+  bg_arm
+  flock -w "$L4_WAIT" 7 &
+  BG_PID=$!
+  bg_disarm
+  if ! wait_bg; then
+    exec 7>&-
+    die "Could not take the Hysteria2 instance lock within ${L4_WAIT}s ($1). Nothing was replaced; retry later."
+  fi
+}
+
 # --- proxyctl decision (spec §12 table) -----------------------------------------
 
 # probe_version prints the installed binary's version (never fails). The child
-# gets no copy of the L1 descriptor.
+# gets no copy of the lock descriptors.
 probe_version() {
-  "$1" version 8>&- 9>&- 2>/dev/null </dev/null || true
+  "$1" version 7>&- 8>&- 9>&- 2>/dev/null </dev/null || true
 }
 
 # probe_capability: `proxyctl node service --help` must exit 0 (spec §4.5).
 probe_capability() {
-  "$1" node service --help >/dev/null 2>&1 8>&- 9>&- </dev/null
+  "$1" node service --help >/dev/null 2>&1 7>&- 8>&- 9>&- </dev/null
 }
 
 sidecar_matches() {
@@ -362,7 +403,7 @@ decide_proxyctl() {
 
 download() { # URL DEST
   bg_arm
-  curl -fsSL --max-time "$DOWNLOAD_TIMEOUT" -o "$2" "$1" 8>&- 9>&- </dev/null &
+  curl -fsSL --max-time "$DOWNLOAD_TIMEOUT" -o "$2" "$1" 7>&- 8>&- 9>&- </dev/null &
   BG_PID=$!
   bg_disarm
   wait_bg
@@ -418,7 +459,12 @@ fetch_candidate() {
 install_proxyctl() {
   local recorded
 
+  acquire_l3 "waiting for the instance lock"
+  acquire_l4 "waiting for the Hysteria2 instance lock"
+  require_role_no
+  require_no_pending_txn
   fetch_candidate
+  compat_check
 
   # Binary first, sidecar second, both renames inside the target directory.
   mv -f "$CAND_BIN" "$PROXYCTL_BIN" || die "Cannot install $PROXYCTL_BIN"
@@ -435,6 +481,7 @@ install_proxyctl() {
     || die "Post-install check failed: $PROXYCTL_BIN does not match $SIDECAR; rerun with --replace-proxyctl."
   [[ "$(probe_version "$PROXYCTL_BIN")" == "$PROXYCTL_VERSION" ]] \
     || die "Post-install check failed: $PROXYCTL_BIN does not report $PROXYCTL_VERSION; rerun with --replace-proxyctl."
+  exec 7>&- 8>&-
   echo "Installed proxyctl $PROXYCTL_VERSION at $PROXYCTL_BIN" >&2
 }
 
@@ -445,6 +492,9 @@ install_proxyctl() {
 require_no_pending_txn() {
   if [[ -e "$REALITY_TXN_DIR" || -L "$REALITY_TXN_DIR" ]] || compgen -G "$REALITY_TOMB_GLOB" >/dev/null; then
     die "A Reality instance transaction is pending (${REALITY_TXN_DIR} or a tombstone exists). Run 'sudo proxyctl node service recover' first; nothing was changed."
+  fi
+  if [[ -e "$HY2_TXN_DIR" || -L "$HY2_TXN_DIR" ]] || compgen -G "$HY2_TOMB_GLOB" >/dev/null; then
+    die "A Hysteria2 instance transaction is pending (${HY2_TXN_DIR} or a tombstone exists). Run 'sudo proxyctl node service recover --type hysteria2' first; nothing was changed."
   fi
 }
 
@@ -493,8 +543,27 @@ instance_assets_absent() {
   return 0
 }
 
-# snapshot_assets prints a fingerprint of every path under the four roots:
-# path, type, owner, mode, and content hash (regular files) or link target.
+hy2_roots() {
+  printf '%s\n' "$HY2_STATE_DIR" "$HY2_CONFIG_DIR" "$HY2_UNIT_FILE" "$HY2_BIN_DIR"
+}
+
+hy2_assets_absent() {
+  local root
+  while IFS= read -r root; do
+    if [[ -e "$root" || -L "$root" ]]; then
+      return 1
+    fi
+  done < <(hy2_roots)
+  return 0
+}
+
+all_instance_roots() {
+  reality_roots
+  hy2_roots
+}
+
+# snapshot_assets prints a fingerprint of every path under all Reality and
+# Hysteria2 roots: path, type, owner, mode, and content hash or link target.
 snapshot_assets() {
   local root listing path meta extra
   while IFS= read -r root; do
@@ -508,28 +577,33 @@ snapshot_assets() {
       meta="$(stat -c '%F|%u:%g|%a' -- "$path" 2>/dev/null)" || return 1
       extra=""
       if [[ -L "$path" ]]; then
-        extra="$(readlink -- "$path")" || return 1
+        extra="$(readlink -n -- "$path" | sha256_stdin)" || return 1
       elif [[ -f "$path" ]]; then
         extra="$(sha256_file "$path")" || return 1
       fi
       printf '%s|%s|%s\n' "$path" "$meta" "$extra"
     done <<<"$listing"
-  done < <(reality_roots)
+  done < <(all_instance_roots)
 }
 
-# compat_check: spec §12 read-only compatibility check of the candidate.
-# Nothing to verify when no instance asset exists. Otherwise: L3 handover (the
-# parent keeps L1 and releases L3; the child has neither fd 9 nor fd 8 and
-# takes L3 itself), `node service show` must exit 0 within SHOW_TIMEOUT, then
-# the parent re-takes L3 and re-checks role, transaction state and that no
-# instance asset changed.
+# compat_check: spec §4.2 / §12 read-only compatibility check of the candidate.
+# Runs `node service show` when Reality assets exist and `node service show
+# --type hysteria2` when Hysteria2 assets exist, with L4->L3 released before
+# invoking the child (and re-acquired in L3->L4 order afterwards).
 compat_check() {
-  local before after timeout_cmd rc=0
+  local before after timeout_cmd rc=0 has_reality=0 has_hy2=0
 
-  if instance_assets_absent; then
-    echo "No Reality instance assets found; skipping the compatibility check." >&2
+  if ! instance_assets_absent; then
+    has_reality=1
+  fi
+  if ! hy2_assets_absent; then
+    has_hy2=1
+  fi
+  if [[ "$has_reality" -eq 0 && "$has_hy2" -eq 0 ]]; then
+    echo "No Reality or Hysteria2 instance assets found; skipping the compatibility check." >&2
     return 0
   fi
+  [[ "${SHOW_TIMEOUT:-}" =~ ^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$ ]] || die "Invalid SHOW_TIMEOUT: ${SHOW_TIMEOUT:-}"
   command -v setsid >/dev/null 2>&1 || die "setsid is required for the compatibility check"
   # Ubuntu 26.04's uutils timeout can leave descendants alive after -s KILL.
   if ! timeout_cmd="$(command -v gnutimeout || command -v timeout)" ||
@@ -537,34 +611,55 @@ compat_check() {
     die "GNU timeout is required for the compatibility check (Ubuntu 26.04: install gnu-coreutils)"
   fi
 
-  before="$(snapshot_assets)" || die "Cannot read the Reality instance assets for the compatibility check"
-  echo "Checking that proxyctl $PROXYCTL_VERSION can read the existing Reality instance (node service show)." >&2
+  before="$(snapshot_assets)" || die "Cannot read the node instance assets for the compatibility check"
 
-  exec 8>&-
-  # The child runs in its own session so the whole process tree can be killed;
-  # timeout enforces SHOW_TIMEOUT. Neither fd 9 (L1) nor fd 8 (L3) is inherited.
-  bg_arm
-  BG_GROUP=1
-  # --wait: setsid forks (and its parent returns at once) when it happens to be a
-  # process group leader, which would make wait_bg see exit 0 before the check
-  # ran; with --wait it always waits for and returns the child's exit status.
-  setsid --wait "$timeout_cmd" -s KILL "$SHOW_TIMEOUT" "$CAND_BIN" node service show >/dev/null 8>&- 9>&- </dev/null &
-  BG_PID=$!
-  bg_disarm
-  wait_bg || rc=$?
-  if [[ "$rc" -ne 0 ]]; then
-    if [[ "$rc" -eq 124 || "$rc" -eq 137 ]]; then
-      die "The compatibility check ('node service show' of the new proxyctl) did not finish within ${SHOW_TIMEOUT}s. Nothing was replaced."
+  # Release L4 then L3 (strict reverse order) so the candidate can take L3/L4.
+  exec 7>&- 8>&-
+  # Disable job control so the background job is never a process group leader
+  # (preventing setsid --wait from forking into a different PGID).
+  set +m 2>/dev/null || true
+
+  if [[ "$has_reality" -eq 1 ]]; then
+    echo "Checking that proxyctl $PROXYCTL_VERSION can read the existing Reality instance (node service show)." >&2
+    rc=0
+    bg_arm
+    BG_GROUP=1
+    setsid --wait "$timeout_cmd" -s KILL "$SHOW_TIMEOUT" "$CAND_BIN" node service show >/dev/null 7>&- 8>&- 9>&- </dev/null &
+    BG_PID=$!
+    bg_disarm
+    wait_bg || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+      if [[ "$rc" -eq 124 || "$rc" -eq 137 ]]; then
+        die "The compatibility check ('node service show' of the new proxyctl) did not finish within ${SHOW_TIMEOUT}s. Nothing was replaced."
+      fi
+      die "The compatibility check ('node service show' of the new proxyctl) failed with exit code $rc; the new proxyctl cannot read the existing Reality instance. Nothing was replaced."
     fi
-    die "The compatibility check ('node service show' of the new proxyctl) failed with exit code $rc; the new proxyctl cannot read the existing Reality instance. Nothing was replaced."
+  fi
+
+  if [[ "$has_hy2" -eq 1 ]]; then
+    echo "Checking that proxyctl $PROXYCTL_VERSION can read the existing Hysteria2 instance (node service show --type hysteria2)." >&2
+    rc=0
+    bg_arm
+    BG_GROUP=1
+    setsid --wait "$timeout_cmd" -s KILL "$SHOW_TIMEOUT" "$CAND_BIN" node service show --type hysteria2 >/dev/null 7>&- 8>&- 9>&- </dev/null &
+    BG_PID=$!
+    bg_disarm
+    wait_bg || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+      if [[ "$rc" -eq 124 || "$rc" -eq 137 ]]; then
+        die "The compatibility check ('node service show --type hysteria2' of the new proxyctl) did not finish within ${SHOW_TIMEOUT}s. Nothing was replaced."
+      fi
+      die "The compatibility check ('node service show --type hysteria2' of the new proxyctl) failed with exit code $rc; the new proxyctl cannot read the existing Hysteria2 instance. Nothing was replaced."
+    fi
   fi
 
   acquire_l3 "after the compatibility check"
+  acquire_l4 "after the compatibility check"
   require_role_no
   require_no_pending_txn
-  after="$(snapshot_assets)" || die "Cannot read the Reality instance assets after the compatibility check"
+  after="$(snapshot_assets)" || die "Cannot read the node instance assets after the compatibility check"
   if [[ "$after" != "$before" ]]; then
-    die "The Reality instance assets changed during the compatibility check. Nothing was replaced; retry."
+    die "The node instance assets changed during the compatibility check. Nothing was replaced; retry."
   fi
 }
 
@@ -714,13 +809,14 @@ replace_and_verify() {
     echo "The sing-box version pinned by this proxyctl may differ from the one the Reality instance uses."
     echo "Run 'sudo proxyctl node service show' to check, and 'sudo proxyctl node service reinstall' if needed."
   } >&2
-  exec 8>&- 9>&-
+  exec 7>&- 8>&- 9>&-
   exit 0
 }
 
 run_upgrade() {
   acquire_l1
   acquire_l3 "waiting for the instance lock"
+  acquire_l4 "waiting for the Hysteria2 instance lock"
   require_role_no
   require_no_pending_txn
   decide_upgrade

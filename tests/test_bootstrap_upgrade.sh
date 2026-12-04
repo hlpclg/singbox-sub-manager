@@ -40,7 +40,7 @@ trap cleanup EXIT
 
 SCRIPT="$REPO_ROOT/bootstrap-node.sh"
 SCRIPT_UNDER_TEST="$SCRIPT"
-FIXED_VERSION="v0.10.2"
+FIXED_VERSION="v0.11.0"
 OLD_VERSION="v0.9.0"
 
 pass=0
@@ -377,7 +377,9 @@ build_env() {
     "OS_RELEASE_FILE=$C/os-release"
     "LOCK_WAIT=$LOCK_WAIT_VAL"
     "REALITY_LOCK_FILE=$L3F"
+    "HY2_LOCK_FILE=$C/l4.lock"
     "L3_WAIT=$L3_WAIT_VAL"
+    "L4_WAIT=$L3_WAIT_VAL"
     "SHOW_TIMEOUT=$SHOW_TIMEOUT_VAL"
     "REALITY_STATE_DIR=$STATE"
     "REALITY_CONFIG_DIR=$CONF"
@@ -385,6 +387,12 @@ build_env() {
     "REALITY_BIN_DIR=$LIB"
     "REALITY_TXN_DIR=$TXN"
     "REALITY_TOMB_GLOB=$TOMBGLOB"
+    "HY2_STATE_DIR=$C/hy2-state"
+    "HY2_CONFIG_DIR=$C/hy2-config"
+    "HY2_UNIT_FILE=$C/hy2.service"
+    "HY2_BIN_DIR=$C/hy2-bin"
+    "HY2_TXN_DIR=$C/hy2-txn"
+    "HY2_TOMB_GLOB=$C/vlib/.proxyctl-hy2-txn.tomb-*"
     "PREVIOUS_DIR=$PREV"
     "FAKE_UID=$C_UID"
     "FAKE_UNAME_M=$C_UNAME_M"
@@ -703,7 +711,7 @@ test_upgrade_table() {
   expect "same version: locks free" locks_free
 
   up_case table-newer
-  make_installed "v0.11.0" 0 valid
+  make_installed "v0.12.0" 0 valid
   OLD_SHA="$(sha_of "$BIN")"
   run_boot --upgrade
   expect_rc "newer installed: 1 (no downgrade)" 1
@@ -712,11 +720,11 @@ test_upgrade_table() {
   expect "newer installed: unchanged" installed_is_old
 
   up_case table-newer-patch
-  make_installed "v0.10.3" 0 valid
+  make_installed "v0.11.1" 0 valid
   OLD_SHA="$(sha_of "$BIN")"
   run_boot --upgrade
-  expect_rc "v0.10.3 > v0.10.2: 1" 1
-  expect "v0.10.3: no download" no_curl
+  expect_rc "v0.11.1 > v0.11.0: 1" 1
+  expect "v0.11.1: no download" no_curl
 
   local ov
   for ov in v0.9.0 v0.9.9 v0.8.0; do
@@ -824,7 +832,7 @@ test_candidate_verification() {
   assert_untouched "duplicate checksums entry"
 
   up_case cand-version-wrong
-  stage_download "v0.10.3" 0
+  stage_download "v0.12.1" 0
   run_boot --upgrade
   expect_rc "candidate version mismatch: 1" 1
   lines="$(grep '^NEW' "$C/log/exec.log" | tr '\n' ';')"
@@ -1663,7 +1671,7 @@ run_boot_real() {
   local env_args=() kv
   for kv in "${BOOT_ENV[@]}"; do
     case "$kv" in
-      REALITY_LOCK_FILE=*|REALITY_STATE_DIR=*|REALITY_CONFIG_DIR=*|REALITY_UNIT_FILE=*|REALITY_BIN_DIR=*|REALITY_TXN_DIR=*|REALITY_TOMB_GLOB=*|L3_WAIT=*|SHOW_TIMEOUT=*) ;;
+      REALITY_LOCK_FILE=*|REALITY_STATE_DIR=*|REALITY_CONFIG_DIR=*|REALITY_UNIT_FILE=*|REALITY_BIN_DIR=*|REALITY_TXN_DIR=*|REALITY_TOMB_GLOB=*|HY2_LOCK_FILE=*|HY2_STATE_DIR=*|HY2_CONFIG_DIR=*|HY2_UNIT_FILE=*|HY2_BIN_DIR=*|HY2_TXN_DIR=*|HY2_TOMB_GLOB=*|L3_WAIT=*|L4_WAIT=*|SHOW_TIMEOUT=*) ;;
       *) env_args+=("$kv") ;;
     esac
   done

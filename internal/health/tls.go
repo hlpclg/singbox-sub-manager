@@ -25,6 +25,9 @@ func (c httpsSubscriptionCheckImpl) Run(ctx context.Context, cfg Config) Result 
 	if ctx.Err() != nil {
 		return tlsResult(c.ID(), c.Name(), StatusFail, "timeout or cancelled")
 	}
+	if cfg.SubscriptionStateError != "" {
+		return tlsResult(c.ID(), c.Name(), StatusFail, cfg.SubscriptionStateError)
+	}
 	if cfg.TokenErr != nil || !ValidToken(cfg.Token) {
 		return tlsResult(c.ID(), c.Name(), StatusFail, "token unavailable")
 	}
@@ -83,9 +86,88 @@ func (c httpsSubscriptionCheckImpl) Run(ctx context.Context, cfg Config) Result 
 		return tlsResult(c.ID(), c.Name(), StatusFail, httpContextError(reqCtx, readErr))
 	}
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusNotFound && cfg.UninitializedSubscription {
+			return Result{
+				ID:      c.ID(),
+				Name:    c.Name(),
+				Status:  StatusWarn,
+				Code:    CodeUninitializedSubscription,
+				Message: "HTTP 404 (no enabled nodes published yet)",
+			}
+		}
 		return tlsResult(c.ID(), c.Name(), StatusFail, "HTTP status not 200")
 	}
 	return tlsResult(c.ID(), c.Name(), StatusPass, "HTTP 200")
+}
+
+type httpsCaddyCheckImpl struct{}
+
+func httpsCaddyCheck() Check             { return httpsCaddyCheckImpl{} }
+func (httpsCaddyCheckImpl) ID() string   { return "https.caddy" }
+func (httpsCaddyCheckImpl) Name() string { return "caddy HTTPS health" }
+
+func (c httpsCaddyCheckImpl) Run(ctx context.Context, cfg Config) Result {
+	if ctx.Err() != nil {
+		return tlsResult(c.ID(), c.Name(), StatusFail, "timeout or cancelled")
+	}
+	if cfg.Domain == "" {
+		return tlsResult(c.ID(), c.Name(), StatusFail, "domain unavailable")
+	}
+
+	timeouts := tlsTimeouts(cfg)
+	reqCtx, cancel := context.WithTimeout(ctx, timeouts.HTTP)
+	defer cancel()
+	target := "https://" + cfg.Domain + "/.well-known/proxyctl-health"
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, target, nil)
+	if err != nil {
+		return tlsResult(c.ID(), c.Name(), StatusFail, "request failed")
+	}
+	conn, err := tlsDial(reqCtx, cfg, timeouts.TCPConnect)
+	if err != nil {
+		return tlsResult(c.ID(), c.Name(), StatusFail, httpContextError(reqCtx, err))
+	}
+	tlsConn := tls.Client(conn, tlsConfig(cfg))
+	defer tlsConn.Close()
+	handshakeCtx, cancelHandshake := context.WithTimeout(reqCtx, timeouts.TLS)
+	err = tlsConn.HandshakeContext(handshakeCtx)
+	cancelHandshake()
+	if err != nil {
+		return tlsResult(c.ID(), c.Name(), StatusFail, httpContextError(reqCtx, err))
+	}
+
+	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-reqCtx.Done():
+			_ = tlsConn.Close()
+		case <-stopWatch:
+		}
+	}()
+	defer func() { close(stopWatch); <-watchDone }()
+	if deadline, ok := reqCtx.Deadline(); ok {
+		_ = tlsConn.SetDeadline(deadline)
+	}
+	if err := req.Write(tlsConn); err != nil {
+		return tlsResult(c.ID(), c.Name(), StatusFail, httpContextError(reqCtx, err))
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(tlsConn), req)
+	if err != nil {
+		return tlsResult(c.ID(), c.Name(), StatusFail, httpContextError(reqCtx, err))
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return tlsResult(c.ID(), c.Name(), StatusFail, httpContextError(reqCtx, readErr))
+	}
+	if resp.StatusCode != http.StatusOK {
+		return tlsResult(c.ID(), c.Name(), StatusFail, "HTTP status not 200")
+	}
+	if strings.TrimSpace(string(body)) != "ok" {
+		return tlsResult(c.ID(), c.Name(), StatusFail, "unexpected health response body")
+	}
+	return tlsResult(c.ID(), c.Name(), StatusPass, "HTTP 200 ok")
 }
 
 type tlsCertificateCheckImpl struct{}

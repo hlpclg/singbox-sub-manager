@@ -32,3 +32,11 @@ func ConcurrentIDs() map[string]bool {
 		"tls.expiry":        true,
 	}
 }
+
+// ConcurrentIDsForComponents returns the concurrent check IDs for componentized
+// health runs (including https.caddy).
+func ConcurrentIDsForComponents() map[string]bool {
+	ids := ConcurrentIDs()
+	ids["https.caddy"] = true
+	return ids
+}

@@ -47,6 +47,7 @@ func GenerateConfig(n nodes.Node, listenPort int) ([]byte, error) {
 			},
 			"tls": map[string]interface{}{
 				"enabled":     true,
+				"insecure":    true,
 				"server_name": n.SNI,
 			},
 		}

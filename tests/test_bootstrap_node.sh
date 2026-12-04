@@ -30,7 +30,7 @@ trap cleanup EXIT
 
 SCRIPT="$REPO_ROOT/bootstrap-node.sh"
 SCRIPT_UNDER_TEST="$SCRIPT"
-FIXED_VERSION="v0.10.2"
+FIXED_VERSION="v0.11.0"
 
 pass=0
 fail=0
@@ -56,6 +56,20 @@ log_dir='@LOGDIR@'
 { printf '%s' "$label"; printf ' %s' "$@"; printf '\n'; } >> "$log_dir/exec.log"
 if [[ "${1:-}" == version ]]; then printf '%s\n' '@VERSION@'; exit 0; fi
 if [[ "${1:-}" == node && "${2:-}" == service && "${3:-}" == --help && $# -eq 3 ]]; then exit @CAP@; fi
+if [[ "${1:-}" == node && "${2:-}" == service && "${3:-}" == show ]]; then
+  if [[ -n "${STUB_SHOW_MUTATE:-}" ]]; then
+    printf 'mutated\n' >> "$STUB_SHOW_MUTATE"
+  fi
+  if [[ "${STUB_SHOW_MODE:-ok}" == "hang" ]]; then
+    sleep 30 &
+    wait $!
+    exit 0
+  fi
+  if [[ "${STUB_SHOW_MODE:-ok}" == "fail" ]]; then
+    exit 1
+  fi
+  exit 0
+fi
 if [[ "${1:-}" == node ]]; then
   printf '%s\0' "$@" > "$log_dir/final.args"
   printf '%s\n' "$label" > "$log_dir/final.label"
@@ -173,6 +187,20 @@ build_env() {
   BOOT_ENV=(
     "PATH=$C/fake:$PATH"
     "LOCK_FILE=$LOCKF"
+    "REALITY_LOCK_FILE=$C/l3.lock"
+    "HY2_LOCK_FILE=$C/l4.lock"
+    "HY2_STATE_DIR=$C/hy2-state"
+    "HY2_CONFIG_DIR=$C/hy2-config"
+    "HY2_UNIT_FILE=$C/hy2.service"
+    "HY2_BIN_DIR=$C/hy2-bin"
+    "HY2_TXN_DIR=$C/hy2-txn"
+    "HY2_TOMB_GLOB=$C/.hy2-txn.tomb-*"
+    "REALITY_STATE_DIR=$C/reality-state"
+    "REALITY_CONFIG_DIR=$C/reality-config"
+    "REALITY_UNIT_FILE=$C/reality.service"
+    "REALITY_BIN_DIR=$C/reality-bin"
+    "REALITY_TXN_DIR=$C/reality-txn"
+    "REALITY_TOMB_GLOB=$C/reality-tomb-*"
     "PROXYCTL_BIN=$BIN"
     "INSTALL_JSON=$C/etc/install.json"
     "TOKEN_FILE=$C/var/token"
@@ -331,8 +359,8 @@ test_first_install() {
   expect_rc "first install: exec'd proxyctl result passes through" 0
   expect "first install: asset and checksums fetched from the fixed Release, env ignored" \
     bash -c '
-      grep -qx "https://github.com/hlpclg/singbox-sub-manager/releases/download/v0.10.2/proxyctl-linux-amd64|120|'"$C"'/bin" "$1" &&
-      grep -qx "https://github.com/hlpclg/singbox-sub-manager/releases/download/v0.10.2/checksums.txt|120|'"$C"'/bin" "$1" &&
+      grep -qx "https://github.com/hlpclg/singbox-sub-manager/releases/download/'"$FIXED_VERSION"'/proxyctl-linux-amd64|120|'"$C"'/bin" "$1" &&
+      grep -qx "https://github.com/hlpclg/singbox-sub-manager/releases/download/'"$FIXED_VERSION"'/checksums.txt|120|'"$C"'/bin" "$1" &&
       [[ "$(wc -l < "$1")" -eq 2 ]]' _ "$C/log/curl.log"
   expect "first install: binary installed and sidecar matches" installed_matches_download
   expect "first install: binary mode 0755" mode_is "$BIN" 755
@@ -485,7 +513,7 @@ test_row_same_version_no_capability() {
 
 test_row_newer() {
   local v flag
-  for v in v0.10.3 v0.11.0 v1.0.0 v0.10.10; do
+  for v in v0.11.1 v0.12.0 v1.0.0 v0.11.10; do
     for flag in none replace; do
       new_case "row-newer-$v-$flag"
       make_installed "$v" 0 valid
@@ -797,7 +825,7 @@ setup_checksum_two_different_lines() {
   printf '%s  proxyctl-linux-amd64\n%064d  *proxyctl-linux-amd64\n' \
     "$(sha_of "$C/dl/proxyctl-linux-amd64")" 3 > "$C/dl/checksums.txt"
 }
-setup_version_mismatch() { stage_download v0.10.3 0; }
+setup_version_mismatch() { stage_download v0.12.1 0; }
 setup_version_empty() { make_stub "$C/dl/proxyctl-linux-amd64" "" 0 NEW; write_sums "$C/dl/checksums.txt"; }
 setup_capability_fail() { stage_download "$FIXED_VERSION" 1; }
 
@@ -918,9 +946,70 @@ test_no_instance_assets_written() {
     bash -c '
       cd "$1"
       extra="$(find . -mindepth 1 \( -path ./fake -o -path ./dl -o -path ./log \) -prune -o -type f -print \
-        | grep -v -e "^./bin/proxyctl$" -e "^./bin/proxyctl.sha256$" -e "^./l1.lock$" \
+        | grep -v -e "^./bin/proxyctl$" -e "^./bin/proxyctl.sha256$" -e "^./l1.lock$" -e "^./l3.lock$" -e "^./l4.lock$" \
                   -e "^./os-release$" -e "^./stdout$" -e "^./stderr$" || true)"
       [[ -z "$extra" ]]' _ "$C"
+}
+
+test_first_install_replace_reality_compat_gate() {
+  # 1. --replace-proxyctl with Reality assets and passing show succeeds
+  new_case replace-compat-ok
+  make_installed "$FIXED_VERSION" 0 mismatch
+  stage_download "$FIXED_VERSION" 0
+  mkdir -p "$C/reality-state"
+  printf '{"schema":1}\n' > "$C/reality-state/instance.json"
+  run_boot --replace-proxyctl --name n --server 1.2.3.4
+  expect "replace-proxyctl with passing show exits 0" test "$RC" -eq 0
+  expect "replace-proxyctl invoked candidate node service show without --type" \
+    grep -q '^NEW node service show$' "$C/log/exec.log"
+  expect "replace-proxyctl installed new binary" test "$(cat "$C/log/final.label")" = "NEW"
+
+  # 2. --replace-proxyctl with failing show aborts without replacing binary
+  new_case replace-compat-fail
+  make_installed "$FIXED_VERSION" 0 mismatch
+  local old_hash
+  old_hash="$(sha_of "$BIN")"
+  stage_download "$FIXED_VERSION" 0
+  mkdir -p "$C/reality-state"
+  printf '{"schema":1}\n' > "$C/reality-state/instance.json"
+  EXTRA_ENV=("STUB_SHOW_MODE=fail")
+  run_boot --replace-proxyctl --name n --server 1.2.3.4
+  expect "replace-proxyctl with failing show exits 1" test "$RC" -eq 1
+  expect "replace-proxyctl with failing show keeps original binary" test "$(sha_of "$BIN")" = "$old_hash"
+
+  # 3. --replace-proxyctl with hanging show times out and keeps original binary
+  new_case replace-compat-timeout
+  make_installed "$FIXED_VERSION" 0 mismatch
+  old_hash="$(sha_of "$BIN")"
+  stage_download "$FIXED_VERSION" 0
+  mkdir -p "$C/reality-state"
+  printf '{"schema":1}\n' > "$C/reality-state/instance.json"
+  EXTRA_ENV=("STUB_SHOW_MODE=hang" "SHOW_TIMEOUT=1")
+  run_boot --replace-proxyctl --name n --server 1.2.3.4
+  expect "replace-proxyctl with hanging show exits 1" test "$RC" -eq 1
+  expect "replace-proxyctl with hanging show keeps original binary" test "$(sha_of "$BIN")" = "$old_hash"
+
+  # 4. --replace-proxyctl with asset mutated during show aborts without replacing binary
+  new_case replace-compat-mutated
+  make_installed "$FIXED_VERSION" 0 mismatch
+  old_hash="$(sha_of "$BIN")"
+  stage_download "$FIXED_VERSION" 0
+  mkdir -p "$C/reality-state"
+  printf '{"schema":1}\n' > "$C/reality-state/instance.json"
+  EXTRA_ENV=("STUB_SHOW_MUTATE=$C/reality-state/instance.json")
+  run_boot --replace-proxyctl --name n --server 1.2.3.4
+  expect "replace-proxyctl with mutated asset during show exits 1" test "$RC" -eq 1
+  expect "replace-proxyctl with mutated asset keeps original binary" test "$(sha_of "$BIN")" = "$old_hash"
+
+  # 5. --replace-proxyctl with pending Reality txn refuses without replacing binary
+  new_case replace-compat-pending-txn
+  make_installed "$FIXED_VERSION" 0 mismatch
+  old_hash="$(sha_of "$BIN")"
+  stage_download "$FIXED_VERSION" 0
+  mkdir -p "$C/reality-txn"
+  run_boot --replace-proxyctl --name n --server 1.2.3.4
+  expect "replace-proxyctl with pending Reality txn exits 1" test "$RC" -eq 1
+  expect "replace-proxyctl with pending Reality txn keeps original binary" test "$(sha_of "$BIN")" = "$old_hash"
 }
 
 main() {
@@ -953,6 +1042,7 @@ main() {
   test_no_args_non_tty
   test_tty
   test_no_instance_assets_written
+  test_first_install_replace_reality_compat_gate
 }
 
 main

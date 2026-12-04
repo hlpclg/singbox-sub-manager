@@ -66,9 +66,9 @@ free -m; sudo dmesg -T | grep -iE 'out of memory|killed process' | tail -5
 
 ## 崩溃后残留的事务目录（`*-txn` / `.proxyctl-*.tomb-*`）
 
-v0.10 起，Reality 实例生命周期操作与订阅中心发布共用同一套持久化事务引擎：任何中途中断（进程被杀、系统断电、取消）都会在磁盘上留下事务区（例如 `/var/lib/proxyctl-reality-txn/`、`/var/lib/singbox-sub-manager/publish/`）或墓碑目录（`.proxyctl-reality-txn.tomb-<txn_id>`、`.publish.tomb-<txn_id>`），直到下一次自动回滚或 `recover` 把它清理干净。
+v0.10 起，Reality 实例生命周期操作、独立 Hysteria2 实例生命周期操作（v0.11）与订阅中心发布共用同一套持久化事务引擎：任何中途中断（进程被杀、系统断电、取消）都会在磁盘上留下事务区（`/var/lib/proxyctl-reality-txn/`、`/var/lib/proxyctl-hy2-txn/`、`/var/lib/singbox-sub-manager/publish/`）或墓碑目录（`.proxyctl-reality-txn.tomb-<txn_id>`、`.proxyctl-hy2-txn.tomb-<txn_id>`、`.publish.tomb-<txn_id>`），直到下一次自动回滚或 `recover` 把它清理干净。
 
-Reality 节点机上用 `sudo proxyctl node service recover` 处理；订阅中心上的发布事务用 `sudo proxyctl node publish --recover` 处理（见下一节）。`node service show` 等命令在这种状态下返回 1 并提示存在未完成事务。
+Reality 节点用 `sudo proxyctl node service recover` 处理；独立 Hysteria2 节点用 `sudo proxyctl node service recover --type hysteria2` 处理；订阅中心上的发布事务用 `sudo proxyctl node publish --recover` 处理（见下一节）。`node service show` 等命令在这种状态下返回 1 并提示存在未完成事务；无未完成事务时执行 `recover` 返回 1。
 
 - **不要手工删除事务区或墓碑目录，也不要手工编辑其中的 `journal.json`**：快照可能含私钥，且手工修改会破坏恢复所依赖的记录。
 - 执行 `sudo proxyctl node service recover`：残留在“执行中/回滚中”的事务被回滚（并恢复 systemd 状态和服务，原本运行的会 restart 并重跑门禁）；已提交的事务只做向前清理；墓碑目录直接整体删除；只含 `journal.json.tmp` 或为空的事务区被丢弃。成功返回 0。recover 本身被中断后可以直接再执行一次。
@@ -94,7 +94,7 @@ Reality 节点机上用 `sudo proxyctl node service recover` 处理；订阅中�
 
 ### 遗留的发布事务（事务区 `/var/lib/singbox-sub-manager/publish/` 或墓碑 `.publish.tomb-<txn_id>`）
 
-进程被杀、断电，或提交后清理失败时，会在 `/var/lib/singbox-sub-manager/` 下留下事务区或墓碑。此时下列命令都会拒绝执行并返回 1，提示先恢复：`proxyctl node publish`、写默认 `nodes.conf` 的 `node add/edit/enable/disable/remove/migrate`（不带 `--publish` 也一样）、独立执行的 `proxyctl restore`、`install-proxy.sh` 的 install/update/rollback、`merge-nodes.sh`。恢复：
+进程被杀、断电，或提交后清理失败时，会在 `/var/lib/singbox-sub-manager/` 下留下事务区或墓碑。此时下列命令都会无条件拒绝执行并返回 1（即使本机没有任何 Reality 实例），提示先恢复：`proxyctl node publish`、写默认 `nodes.conf` 的 `node add/edit/enable/disable/remove/migrate`（不带 `--publish` 也一样）、`proxyctl restore`、写入正式订阅根的 `proxyctl merge` / `proxyctl subscription build`、`install-proxy.sh` 的 install/update/rollback、`merge-nodes.sh`。恢复：
 
 ```bash
 sudo proxyctl node publish --recover
@@ -105,6 +105,24 @@ sudo proxyctl node publish --recover
 - `sudo proxyctl node publish --recover --abandon`：仅当三个文件和 staging 都已经回到事务前状态、且没有未登记临时名时才可用；它直接删除事务区（返回 0），不做任何其他动作。条件不满足（包括已提交的事务）返回 1，不做任何修改。
 - **仍然返回 5 时的人工出口**（例如路径被上面几类以外的程序改写，`--abandon` 又因为路径不在事务前状态而不可用）：先人工核对 `nodes.conf`、`<subscription_root>/<token>/clash.yaml` 和 `sr.txt` 的当前内容，确认**可以接受当前状态**之后，删除 `/var/lib/singbox-sub-manager/publish/` 和 `/var/lib/singbox-sub-manager/.publish.tomb-*` 目录，再执行一次 `sudo proxyctl node publish`，由它按当前的 `nodes.conf` 重新渲染并发布三个文件。同时清理 `dirname(subscription_root)`（通常是 `/var/www`）下残留的 `.proxyctl-publish-*` staging 目录，以及发布目录和 `/etc/singbox-sub-manager/` 里残留的 `.proxyctl-txn-*` 临时文件。事务区的快照含节点凭据：删除前不要把其中内容贴到 issue 或日志里。这是最后手段：只有在 `--recover` 与 `--abandon` 都不可用时才这样做。
 
-### 已知并发限制
+### 锁顺序与并发保护
 
-“发布与 backup/restore/monitor 串行”只对 `proxyctl node publish`、带 `--publish` 的变更和 `merge-nodes.sh` 成立，**不是**全局保证：`install-proxy.sh` 在只持有安装锁时调用 `proxyctl merge` 写订阅文件、用户手动执行的 `proxyctl merge` / `subscription build`（不加锁）、以及写默认 `nodes.conf` 的兼容模式 CRUD（只取安装锁）与独立 `restore`（取恢复锁和 Reality 节点锁）之间，仍可能并发写入——这些是已知的旧路径，本版本不解决。因此把 `proxyctl node publish` 作为标准发布入口。
+所有写路径统一遵循 `L1`（安装/共享 `proxyctl` 与默认 `nodes.conf`）→ `L2`（恢复/监控/订阅输出）→ `L3`（Reality 实例）→ `L4`（独立 Hysteria2 实例，`/run/lock/proxyctl-hysteria2.lock`）的固定锁序，释放顺序相反：
+
+- `install-proxy.sh install`、`merge-nodes.sh`、写入正式订阅根（`/var/www/proxy-sub`）的 `proxyctl merge` / `subscription build` 均持 `L1 -> L2`；当调用支持 `--l1-fd`/`--l2-fd` 的新版 `proxyctl` 时，父子脚本通过内核级继承 fd 交接锁以抵抗父进程异常退出导致的失锁；调用确认旧版（如 `v0.10.2`）时，脚本会关闭子进程锁 fd 并由父进程维持持锁。写入非正式临时目录的 `merge` / `subscription build` 保持不加锁以便离线使用。
+- 独立执行的 `proxyctl restore` 持 `L1 -> L2 -> L3 -> L4`（`--dry-run` 保持只读不加锁），并在持锁后拒绝 80/443 Reality 实例、不一致或未完成事务的 Reality/Hysteria2 实例，放行非 80/443 的合法 Reality 及合法独立 Hysteria2 实例。
+- 写默认 `nodes.conf` 的兼容 CRUD 持 `L1`，在订阅中心主机上放行与合法 Reality/Hysteria2 实例共存，仅在纯节点机上拒绝写入。
+- 若遇到 `another operation is in progress` 或 `monitor is holding the recovery lock`，等待正在运行的安装/发布/备份/监控结束或临时执行 `sudo proxyctl monitor pause` 后重试。
+
+## 共享 `proxyctl` 替换兼容检查失败或自动回滚返回 5
+
+全部 6 个会替换 `/usr/local/bin/proxyctl` 的入口（`install-proxy.sh install/update/rollback`、`merge-nodes.sh`、`bootstrap-node.sh` 及 `bootstrap-node.sh --upgrade`）在检测到本机存在 Reality 或独立 Hysteria2 实例资产时，都会按 `L3 -> L4` 采集资产指纹并反序释放，再对候选二进制分别执行只读 `node service show`（Reality）与 `node service show --type hysteria2`（Hysteria2，15 秒硬超时），重取 `L3 -> L4` 复核角色、事务状态与资产指纹快照：
+
+- **兼容检查失败、超时或期间资产变化**：脚本立即中止，不会替换 `/usr/local/bin/proxyctl`，也不会修改配置。请先确认 `sudo proxyctl node service show` / `sudo proxyctl node service show --type hysteria2` 正常且没有未完成事务（必要时先执行 `sudo proxyctl node service recover` 或 `sudo proxyctl node service recover --type hysteria2`），再重试升级或回滚。
+- **独立 Hysteria2 证书缺失/损坏或过期**：执行 `sudo proxyctl node service reinstall --type hysteria2` 可在事务内成对续签 `/etc/proxyctl-hy2/certs/server.crt` 与 `server.key`；若自检失败会自动成对回滚。
+- **`proxyctl monitor` 跳过 `proxyctl-reality` 或 `proxyctl-hy2` 自愈或出现 `remote_probe_skipped: "no_singbox_runtime"`**：
+  - 若本机正在执行 `proxyctl node service` 维护（`L3`/`L4` 占用）、实例状态已不再是 `Installed`、或目标 TCP/UDP 端口被其他进程占用/归属不可判定，`monitor` 会直接跳过本轮重启且不写入 `recovery_in_progress` 或冷却；待并发操作结束或释放端口后下个周期自动恢复。
+  - 纯订阅中心未安装 `sing-box` 时，30 分钟远程探测会按预期跳过并记录 `remote_probe_skipped: "no_singbox_runtime"`，不影响本机 Caddy 监控与退出码。
+- **`proxyctl restore`（含 `--dry-run`）返回退出码 3（纯订阅中心归档校验拒绝）**：
+  - 纯订阅中心 `proxyctl backup` 仅打包订阅中心资产（不再归档 `/etc/sing-box/config.json`，也不触碰独立 Reality 实例资产）。
+  - `proxyctl restore` 在任何写盘与重启前强制校验三项规则：① 不得包含旧版 `etc/sing-box/config.json`；② 必须包含 `etc/singbox-sub-manager/install.json` 且 `"mode": "center"`；③ 必须包含 `etc/caddy/Caddyfile` 且含 `/.well-known/proxyctl-health` 健康路由。任一项不满足即返回退出码 3 且零写入。

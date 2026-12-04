@@ -18,29 +18,33 @@
 
 顶层用法：`proxyctl node service <install|reinstall|show|uninstall|recover> [args]`；`proxyctl node service --help` 或 `-h` 列出全部子命令，返回 0。
 
+所有 `node service` 子命令均支持可选 `--type vless-reality|hysteria2`（缺省 `vless-reality`，未知值返回 2）。`--type hysteria2` 管理独立 Hysteria2 节点服务（`proxyctl-hy2.service`、UDP 监听、自签 TLS 证书、互斥锁 `L4`：`/run/lock/proxyctl-hysteria2.lock`；变更操作取 `L1 -> L4`，只读 `show` 取 `L4`）。
+
 ### `install`
 
 ```
-proxyctl node service install --name NAME --server ADDR [--port PORT] [--sni SNI]
+proxyctl node service install [--type vless-reality|hysteria2] --name NAME --server ADDR [--port PORT] [--sni SNI]
 ```
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
+| `--type` | 字符串 | 否 | `vless-reality` | 节点协议类型：`vless-reality` 或 `hysteria2` |
 | `--name` | 字符串 | 是 | — | 节点名，规则同 `nodes.Validate`；不能以 `-` 开头 |
 | `--server` | 字符串 | 是 | — | IPv4 字面量或主机名（≤253 字符，每段 1–63 个 `[A-Za-z0-9-]`，不以 `-` 开头/结尾，至少一个 `.`）；不接受 IPv6 字面量 |
-| `--port` | 整数 | 否 | `443` | 1–65535 |
+| `--port` | 整数 | 否 | `443` | 1–65535（VLESS Reality 为 TCP；Hysteria2 为 UDP，与订阅中心 TCP 80/443 不冲突） |
 | `--sni` | 字符串 | 否 | `www.microsoft.com` | 规则同 `--server` 的主机名规则，但不能是 IP 字面量 |
 
-无位置参数。执行顺序：解析并校验取值 → root → 角色 → 快速预检（含 dest 探测）→ 取 L1、L3 → 角色与状态复查 → 事务。退出码见下表。
+无位置参数。执行顺序：解析并校验取值 → root → 角色 → 快速预检（Reality 含 dest 探测，Hysteria2 含 UDP 端口检查）→ 取 `L1, L3`（Reality）或 `L1, L4`（Hysteria2）→ 角色与状态复查 → 事务。退出码见下表。
 
 ### `reinstall`
 
 ```
-proxyctl node service reinstall [--singbox-version V --singbox-sha256 H]
+proxyctl node service reinstall [--type vless-reality|hysteria2] [--singbox-version V --singbox-sha256 H]
 ```
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
+| `--type` | 字符串 | 否 | `vless-reality`（默认）或 `hysteria2` |
 | `--singbox-version` | 字符串 | 与 `--singbox-sha256` 成对 | 显式指定 sing-box 版本；省略时使用本次 `proxyctl` 编译期固定的版本 |
 | `--singbox-sha256` | 字符串 | 与 `--singbox-version` 成对 | 对应架构 tarball 的 SHA256；只给出其中一个返回 2 |
 
@@ -49,28 +53,29 @@ proxyctl node service reinstall [--singbox-version V --singbox-sha256 H]
 ### `show`
 
 ```
-proxyctl node service show
+proxyctl node service show [--type vless-reality|hysteria2]
 ```
 
-只读，无参数，无位置参数。
+只读，无位置参数。
 
 ### `uninstall`
 
 ```
-proxyctl node service uninstall [--purge [--export-backup PATH]]
+proxyctl node service uninstall [--type vless-reality|hysteria2] [--purge [--export-backup PATH]]
 ```
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
+| `--type` | 字符串 | 否 | `vless-reality`（默认）或 `hysteria2` |
 | `--purge` | 布尔（`--purge` 或 `--purge=true|false`） | 否 | 彻底清除：删除身份、manifest 和状态目录；不带时保留身份（“已卸载但保留身份”） |
 | `--export-backup` | 字符串（路径） | 否 | 只能与 `--purge` 一起使用（否则返回 2）；空值返回 2；相对路径按当前工作目录解析；PATH 已存在返回 1，不覆盖 |
 
-无位置参数；`--abandon` 不属于本命令，出现返回 2。执行顺序：解析 → root → 快速预检 → 取 L1、L3 → 复查实例状态 → （`--export-backup`）导出 → 事务。**不检测订阅中心角色。** stdout：不带 `--purge` 输出 disable（备选注释的 remove）；带 `--purge` 输出 remove（备选注释的 disable）。归档内容、限制和不受支持的解压恢复见 [docs/reality-node.md](reality-node.md)，归档含私钥见 [SECURITY.md](../SECURITY.md)。
+无位置参数；`--abandon` 不属于本命令，出现返回 2。执行顺序：解析 → root → 快速预检 → 取 `L1, L3`（Reality）或 `L1, L4`（Hysteria2）→ 复查实例状态 → （`--export-backup`）导出 → 事务。**不检测订阅中心角色。** stdout：不带 `--purge` 输出 disable（备选注释的 remove）；带 `--purge` 输出 remove（备选注释的 disable）。归档内容、限制和不受支持的解压恢复见 [docs/reality-node.md](reality-node.md)，归档含私钥见 [SECURITY.md](../SECURITY.md)。
 
 ### `recover`
 
 ```
-proxyctl node service recover [--abandon]
+proxyctl node service recover [--type vless-reality|hysteria2] [--abandon]
 ```
 
 | 参数 | 类型 | 必填 | 说明 |
@@ -157,15 +162,15 @@ proxyctl node enable|disable|remove --publish [--min-version vX.Y.Z] NAME
 | stdin 与 stdout 都是终端，但不是 root | stderr 提示用 `sudo proxyctl node` 重新运行，返回 1；不读取角色和实例状态，不读取输入 |
 | 任一端不是终端 | 输出 `usage: proxyctl node ...` 到 stderr，返回 2（与 v0.9 相同） |
 
-菜单展示 7 个操作和“退出”，每个操作最终都调用与命令行**同一个**入口（`proxyctl node <子命令> ...`），不存在独立的写入路径：
+菜单展示 7 个操作和“退出”（角色行同时显示 `主机角色：订阅中心=<...>；Reality=<...>；Hysteria2=<...>`），每个操作最终都调用与命令行**同一个**入口（`proxyctl node <子命令> ...`），不存在独立的写入路径：
 
 | 项 | 等价命令 | 说明 |
 |---|---|---|
-| 1 安装 | `sudo proxyctl node service install --name 'N' --server 'S' --port 'P' --sni 'D'` | 公网 IPv4 探测结果只作 `--server` 的默认值，`--port`（默认 443）和 `--sni`（默认 `www.microsoft.com`）同样须确认；取值不合法在确认之前直接返回 2 |
-| 2 显示 | `... node service show` | 任何状态下都可选，由命令自己报告状态 |
-| 3 重装 | `... node service reinstall` | 状态为已安装或已卸载但保留身份，且订阅中心为“否” |
-| 4 卸载 | `... node service uninstall [--purge [--export-backup 'PATH']]` | 已安装可选“保留身份”或“彻底清除”；已卸载但保留身份只能彻底清除；彻底清除时再询问是否导出备份 |
-| 5 添加 | `... node add --publish --type vless-reality --server 'S' --port 'P' --uuid 'U' --public-key 'K' --short-id 'I' --sni 'D' --name 'N'` | 只支持 vless-reality；`--short-id` 留空时打印为 `''` |
+| 1 安装 | `sudo proxyctl node service install [--type hysteria2] --name 'N' --server 'S' --port 'P' --sni 'D'` | 先选择协议（VLESS Reality / Hysteria2）；公网 IPv4 探测结果只作 `--server` 的默认值，参数校验不合法在确认之前直接返回 2 |
+| 2 显示 | `... node service show [--type hysteria2]` | 先选择协议；任何状态下都可选，由命令自己报告状态 |
+| 3 重装 | `... node service reinstall [--type hysteria2]` | 先选择协议；状态为已安装或已卸载但保留身份（Reality 在订阅中心上禁止重装 80/443 端口实例） |
+| 4 卸载 | `... node service uninstall [--type hysteria2] [--purge [--export-backup 'PATH']]` | 先选择协议；已安装可选“保留身份”或“彻底清除”；已卸载但保留身份只能彻底清除；彻底清除时再询问是否导出备份 |
+| 5 添加 | `... node add --publish --type vless-reality|hysteria2 ... --name 'N'` | 先选择协议（VLESS Reality 或 Hysteria2）；Reality 的 `--short-id` 留空时打印为 `''`，Hysteria2 收集 `--password`、`--obfs-password`、`--sni` |
 | 6 管理 | `... node edit --publish [--name ..] [--server ..] [--port ..] [--sni ..] [--uuid ..] [--public-key ..] [--short-id ..] 'NAME'`；`... node enable/disable/remove --publish 'NAME'` | 先列出默认 `nodes.conf` 的节点；edit 只发送你修改过的字段（回车保持不变；short id 输入 `-` 清空）；没有任何修改则取消 |
 | 7 发布 | `... node publish` | |
 
@@ -379,3 +384,32 @@ proxyctl node migrate
 再用 `proxyctl node add --type vless-reality ...` 添加节点。VLESS Reality 节点的 `flow`（`xtls-rprx-vision`）、`fingerprint`（`chrome`）和传输方式（裸 TCP）是固定值，不支持自定义。
 
 **版本兼容警告**：一旦 `nodes.conf` 写入 `TYPE=` 字段（执行过 `node migrate`、`node add` 或任何其他节点管理命令之后），就不能再被 更早版本 的 `proxyctl` 或 `merge-nodes.sh` 解析——它们会报 `unknown key "TYPE"` 并失败。升级到 v0.9.0 后，必须同时把 `install-proxy.sh`/`merge-nodes.sh` 换成 v0.9.0 tag 下的版本，不要混用旧脚本。
+
+---
+
+## 健康检查（`proxyctl health`）
+
+`proxyctl health [--json] [--verbose] [--domain DOMAIN] [--remote --nodes PATH]` 按本机已检测到的主机组件（订阅中心角色与独立 Reality 实例状态）动态编排检查项：
+
+- **订阅中心组件（`role != StatusNo`）**：
+  - 保留既有检查项 ID：`service.caddy`、`port.tcp443`、`port.tcp80`、`config.caddy`、`subscription.token`、`subscription.clash`、`subscription.sr`、`http.subscription`、`tls.certificate`、`tls.expiry`、`dns.resolve`、`disk.space`；
+  - 新增 `https.caddy`：通过 `127.0.0.1:443`（SNI/Host 为订阅域名）探测 `/.well-known/proxyctl-health`，要求 HTTP 200 且正文为 `ok`；
+  - 当订阅中心角色为 `StatusUncertain` 时，显式输出 `role.center` 为 `FAIL` 并列出缺失/损坏项；
+  - **空中心首发前 `WARN`**：仅当角色为 `StatusYes` 且默认 `nodes.conf` 成功解析且启用节点数为 `0` 时，缺失的 `subscription.clash`、`subscription.sr` 和 404 的 `http.subscription` 返回 `warn` 并携带 JSON 字段 `"code": "uninitialized_subscription"`；若 `nodes.conf` 缺失、损坏或角色为 `StatusUncertain`，一律报 `fail`。
+- **独立 Reality 实例（`status != NotInstalled`）**：
+  - `Installed`：追加 `service.reality`、`port.reality`、`config.reality`；
+  - `Inconsistent` / `UnfinishedTxn`：追加 `instance.reality`（`fail`）；
+  - 纯节点机（`role == StatusNo`）跳过订阅中心检查并保留 `disk.space`。
+- **远程节点探测（`--remote`）**：
+  - 优先使用本机有效 `proxyctl-reality` manifest 登记的私有 `sing-box`，其次使用 `PATH` 中的 `sing-box`；
+  - 若均不存在，输出 `remote.runtime` 为 `warn` 并携带 `"code": "remote_probe_runtime_missing"`（退出码 `2`），不触发 crash 或 `fail`。
+
+---
+
+## 监控与自动恢复（`proxyctl monitor`）
+
+`proxyctl monitor [pause|resume|status]` 按本机组件视图动态编排受管服务与必需检查项：
+
+- **订阅中心（`role != StatusNo`）**：监控 `caddy`（触发项 `service.caddy`、`port.tcp443`、`port.tcp80`），持 `L2` 锁执行配置校验、端口归属检查与重启复检。
+- **独立 Reality 实例（`status == Installed`）**：监控 `proxyctl-reality`（触发项 `service.reality`、`port.reality`）。自愈时在持有 `L2` 的基础上非阻塞 `TryLock(L3)`，持锁后重检实例仍为 `Installed` 且无未完成事务，并重读 `instance.json.listen_port` 与 `manifest.json` 私有二进制路径；TCP 端口归属仅在服务停机且端口空闲、或服务活跃且该端口全部监听 socket 均归属其 `MainPID` 时放行。拿不到 `L3`、状态变更或端口归属预检失败时跳过本轮重启，不写 `recovery_in_progress` 或冷却。
+- **30 分钟远程探测降级**：与 `proxyctl health --remote` 复用同一 `sing-box` 运行时解析顺序；纯订阅中心无可用 `sing-box` 时跳过远程探测并在 JSON 报告中记录 `"remote_probe_skipped": "no_singbox_runtime"`，不影响本机服务监控与退出码。

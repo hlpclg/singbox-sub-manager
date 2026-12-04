@@ -31,10 +31,44 @@ extract_function() {
 HARNESS="$TEST_DIR/harness.sh"
 {
   printf '%s\n' '#!/usr/bin/env bash'
+  printf '%s\n' 'PROBE_TIMEOUT="${PROBE_TIMEOUT:-10}"'
+  printf '%s\n' 'L3_WAIT="${L3_WAIT:-5}"'
+  printf '%s\n' 'L4_WAIT="${L4_WAIT:-5}"'
+  printf '%s\n' 'SHOW_TIMEOUT="${SHOW_TIMEOUT:-5}"'
+  printf '%s\n' 'ACTIVE_BG_PGID=""'
+  printf '%s\n' 'ACTIVE_PGID_FILE=""'
+  printf '%s\n' 'SIGNAL_SEEN=0'
+  printf '%s\n' 'REALITY_BASELINE_SNAPSHOT=""'
+  printf '%s\n' "REALITY_LOCK_FILE=\"\${REALITY_LOCK_FILE:-$TEST_DIR/l3.lock}\""
+  printf '%s\n' "HY2_LOCK_FILE=\"\${HY2_LOCK_FILE:-$TEST_DIR/l4.lock}\""
+  printf '%s\n' "REALITY_UNIT_FILE=\"\${REALITY_UNIT_FILE:-$TEST_DIR/reality.service}\""
+  printf '%s\n' "REALITY_CONFIG_DIR=\"\${REALITY_CONFIG_DIR:-$TEST_DIR/reality-cfg}\""
+  printf '%s\n' "REALITY_STATE_DIR=\"\${REALITY_STATE_DIR:-$TEST_DIR/reality-state}\""
+  printf '%s\n' "REALITY_BIN_DIR=\"\${REALITY_BIN_DIR:-$TEST_DIR/reality-bin}\""
+  printf '%s\n' "REALITY_TXN_DIR=\"\${REALITY_TXN_DIR:-$TEST_DIR/reality-txn}\""
+  printf '%s\n' "REALITY_TOMB_GLOB=\"\${REALITY_TOMB_GLOB:-$TEST_DIR/reality-tomb-*}\""
+  printf '%s\n' "HY2_UNIT_FILE=\"\${HY2_UNIT_FILE:-$TEST_DIR/hy2.service}\""
+  printf '%s\n' "HY2_CONFIG_DIR=\"\${HY2_CONFIG_DIR:-$TEST_DIR/hy2-cfg}\""
+  printf '%s\n' "HY2_STATE_DIR=\"\${HY2_STATE_DIR:-$TEST_DIR/hy2-state}\""
+  printf '%s\n' "HY2_BIN_DIR=\"\${HY2_BIN_DIR:-$TEST_DIR/hy2-bin}\""
+  printf '%s\n' "HY2_TXN_DIR=\"\${HY2_TXN_DIR:-$TEST_DIR/hy2-txn}\""
+  printf '%s\n' "HY2_TOMB_GLOB=\"\${HY2_TOMB_GLOB:-$TEST_DIR/hy2-tomb-*}\""
+  printf '%s\n' "PUBLISH_TXN_DIR=\"\${PUBLISH_TXN_DIR:-$TEST_DIR/publish-txn}\""
+  printf '%s\n' "PUBLISH_TOMB_GLOB=\"\${PUBLISH_TOMB_GLOB:-$TEST_DIR/publish-tomb-*}\""
+  printf '%s\n' "INSTALL_JSON=\"\${INSTALL_JSON:-$TEST_DIR/install.json}\""
+  printf '%s\n' "TOKEN_FILE=\"\${TOKEN_FILE:-$TEST_DIR/token}\""
   printf '%s\n' 'log() { echo "[INFO] $1"; }'
   printf '%s\n' 'log_warn() { echo "[WARN] $1" >&2; }'
+  printf '%s\n' 'log_error() { echo "[ERROR] $1" >&2; }'
   printf '%s\n' 'die() { echo "[FATAL] $1" >&2; exit 1; }'
-  for fn in sha256_file trim yaml_quote contains_control_chars url_encode_component validate_node_fields nodes_conf_is_sectioned write_subscriptions_with_shell install_proxyctl run_proxyctl_merge; do
+  for fn in sha256_file sha256_stdin reap_active_bg acquire_reality_lock release_reality_lock \
+            require_no_publish_txn require_no_pending_reality_txn \
+            detect_subscription_center_role require_subscription_center_role \
+            reality_roots hy2_roots all_instance_roots reality_assets_absent hy2_assets_absent snapshot_reality_assets \
+            check_reality_cohost_guard check_hy2_cohost_guard reject_if_incompatible_host \
+            run_service_show_check run_reality_show_check run_hy2_show_check compat_check_reality_candidate \
+            probe_proxyctl_fd_handoff \
+            trim yaml_quote contains_control_chars url_encode_component validate_node_fields nodes_conf_is_sectioned write_subscriptions_with_shell install_proxyctl run_proxyctl_merge; do
     extract_function "$fn"
   done
 } > "$HARNESS"
@@ -73,6 +107,10 @@ if [[ "\${1:-}" == version ]]; then
 fi
 if [[ "\${1:-}" == monitor && "\${2:-}" == --help ]]; then
   exit 0
+fi
+if [[ "\${1:-}" == merge && "\${2:-}" == --help ]]; then
+  printf 'Usage of merge:\\n  -nodes string\\n  -output string\\n' >&2
+  exit 2
 fi
 if [[ "\${1:-}" == merge ]]; then
   printf '%s\\n' '$label' >> '$marker'
