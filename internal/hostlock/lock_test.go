@@ -22,6 +22,7 @@ func testPaths(t *testing.T) Paths {
 		L1: filepath.Join(dir, "l1.lock"),
 		L2: filepath.Join(dir, "l2.lock"),
 		L3: filepath.Join(dir, "l3.lock"),
+		L4: filepath.Join(dir, "l4.lock"),
 	}
 }
 
@@ -34,6 +35,221 @@ func TestDefaultMaxWaitValues(t *testing.T) {
 	}
 	if got := DefaultMaxWait(L3); got != 10*time.Second {
 		t.Errorf("L3 max wait = %v, want 10s", got)
+	}
+	if got := DefaultMaxWait(L4); got != 10*time.Second {
+		t.Errorf("L4 max wait = %v, want 10s", got)
+	}
+	if got := ProdPaths().L4; got != "/run/lock/proxyctl-hysteria2.lock" {
+		t.Errorf("ProdPaths().L4 = %q, want /run/lock/proxyctl-hysteria2.lock", got)
+	}
+}
+
+func TestAcquireL4OrderingAndPartialRollback(t *testing.T) {
+	paths := testPaths(t)
+	var events []string
+	var mu sync.Mutex
+	record := func(e string) {
+		mu.Lock()
+		events = append(events, e)
+		mu.Unlock()
+	}
+	labelOf := map[string]string{
+		paths.L1: "L1",
+		paths.L2: "L2",
+		paths.L3: "L3",
+		paths.L4: "L4",
+	}
+
+	opts := AcquireOptions{
+		NewLocker: func(p string) backup.Locker {
+			return &recordingLocker{path: p, label: labelOf[p], record: record}
+		},
+	}
+
+	lease, err := Acquire(context.Background(), paths, opts, L4, L2, L1, L3)
+	if err != nil {
+		t.Fatalf("Acquire(L4,L2,L1,L3): %v", err)
+	}
+	if err := lease.Release(); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	want := []string{"lock:L1", "lock:L2", "lock:L3", "lock:L4", "unlock:L4", "unlock:L3", "unlock:L2", "unlock:L1"}
+	if fmt.Sprint(events) != fmt.Sprint(want) {
+		t.Fatalf("events = %v, want %v", events, want)
+	}
+
+	// Contention on L4 must release L3, L2, L1 in reverse order.
+	events = nil
+	failL4 := AcquireOptions{
+		MaxWait: func(Level) time.Duration { return 20 * time.Millisecond },
+		NewLocker: func(p string) backup.Locker {
+			return &recordingLocker{path: p, label: labelOf[p], record: record, fail: p == paths.L4}
+		},
+	}
+	if _, err := Acquire(context.Background(), paths, failL4, L1, L2, L3, L4); err == nil {
+		t.Fatal("expected Acquire to fail when L4 is busy")
+	}
+	wantRollback := []string{"lock:L1", "lock:L2", "lock:L3", "unlock:L3", "unlock:L2", "unlock:L1"}
+	if fmt.Sprint(events) != fmt.Sprint(wantRollback) {
+		t.Fatalf("rollback events = %v, want %v", events, wantRollback)
+	}
+}
+
+type recordingLocker struct {
+	path   string
+	label  string
+	record func(string)
+	fail   bool
+}
+
+func (r *recordingLocker) TryLock() error {
+	if r.fail {
+		return errors.New("busy")
+	}
+	r.record("lock:" + r.label)
+	return nil
+}
+
+func (r *recordingLocker) Unlock() error {
+	r.record("unlock:" + r.label)
+	return nil
+}
+
+func TestAcquireRejectsUnknownLevel(t *testing.T) {
+	paths := testPaths(t)
+
+	for _, bad := range []Level{Level(-1), Level(99)} {
+		lease, err := Acquire(context.Background(), paths, AcquireOptions{}, L1, bad)
+		if err == nil {
+			lease.Release()
+			t.Fatalf("Acquire(L1, %v) succeeded, want error for unknown level", bad)
+		}
+		// Must not leave L1 held when rejecting an unknown level.
+		quick, err := Acquire(context.Background(), paths, AcquireOptions{
+			MaxWait: func(Level) time.Duration { return 50 * time.Millisecond },
+		}, L1)
+		if err != nil {
+			t.Fatalf("L1 remained held after rejected Acquire(%v): %v", bad, err)
+		}
+		quick.Release()
+	}
+
+	// Unknown level inside Inherited map must also be rejected before taking any lock.
+	lease, err := Acquire(context.Background(), paths, AcquireOptions{
+		Inherited: map[Level]int{Level(99): 9},
+	}, L1)
+	if err == nil {
+		lease.Release()
+		t.Fatalf("Acquire with unknown Inherited level succeeded, want error")
+	}
+}
+
+func TestAcquireRejectsAcquiringLowerLevelThanInherited(t *testing.T) {
+	paths := testPaths(t)
+
+	// Hold a real flock on L2 to simulate an inherited L2 fd, then attempt to
+	// acquire L1 while holding L2 — must be rejected before adopting L2 or
+	// touching L1 (G2 monotonic ordering).
+	l2 := openAndFlock(t, paths.L2)
+	defer l2.Close()
+
+	adoptCalled := false
+	lockerCalled := false
+	lease, err := Acquire(context.Background(), paths, AcquireOptions{
+		NewLocker: func(path string) backup.Locker {
+			lockerCalled = true
+			return &recordingFakeLocker{}
+		},
+		Inherited: map[Level]int{L2: int(l2.f.Fd())},
+		AdoptInherited: func(fd int, path string) (backup.LockLease, error) {
+			adoptCalled = true
+			return nil, errors.New("should not be called")
+		},
+	}, L1, L2)
+	if err == nil {
+		lease.Release()
+		t.Fatalf("Acquire(L1, inherited L2) succeeded, want G2 lock-order error")
+	}
+	if adoptCalled {
+		t.Fatalf("AdoptInherited was called despite lock-order violation")
+	}
+	if lockerCalled {
+		t.Fatalf("NewLocker was called despite lock-order violation; L1 must not be touched")
+	}
+
+	// L1 must remain untouched and immediately acquirable.
+	quick, err := Acquire(context.Background(), paths, AcquireOptions{
+		MaxWait: func(Level) time.Duration { return 50 * time.Millisecond },
+	}, L1)
+	if err != nil {
+		t.Fatalf("L1 should not have been acquired on rejected call: %v", err)
+	}
+	quick.Release()
+}
+
+func TestAcquireWithInherited_OrderAndUnwind(t *testing.T) {
+	paths := testPaths(t)
+
+	var mu sync.Mutex
+	var releaseOrder []Level
+	adoptedCalls := 0
+	adoptFake := func(fd int, path string) (backup.LockLease, error) {
+		adoptedCalls++
+		return &recordingFakeLocker{level: L1, mu: &mu, order: &releaseOrder}, nil
+	}
+	recordingLocker := func(path string) backup.Locker {
+		var level Level
+		switch path {
+		case paths.L1:
+			level = L1
+		case paths.L2:
+			level = L2
+		case paths.L3:
+			level = L3
+		}
+		return &recordingFakeLocker{level: level, mu: &mu, order: &releaseOrder}
+	}
+
+	lease, err := Acquire(context.Background(), paths, AcquireOptions{
+		NewLocker:      recordingLocker,
+		Inherited:      map[Level]int{L1: 9},
+		AdoptInherited: adoptFake,
+	}, L3, L2, L1)
+	if err != nil {
+		t.Fatalf("Acquire with inherited L1: %v", err)
+	}
+	if adoptedCalls != 1 {
+		t.Fatalf("adoptedCalls = %d, want 1", adoptedCalls)
+	}
+	if err := lease.Release(); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	want := []Level{L3, L2, L1}
+	if len(releaseOrder) != len(want) {
+		t.Fatalf("releaseOrder = %v, want %v", releaseOrder, want)
+	}
+	for i := range want {
+		if releaseOrder[i] != want[i] {
+			t.Fatalf("releaseOrder = %v, want %v", releaseOrder, want)
+		}
+	}
+
+	// If acquiring L2 fails after adopting L1, the adopted L1 lease must be
+	// released (close-only) before returning the error.
+	releaseOrder = nil
+	externalL2 := openAndFlock(t, paths.L2)
+	defer externalL2.Close()
+
+	_, err = Acquire(context.Background(), paths, AcquireOptions{
+		MaxWait:        func(Level) time.Duration { return 50 * time.Millisecond },
+		Inherited:      map[Level]int{L1: 9},
+		AdoptInherited: adoptFake,
+	}, L1, L2)
+	if err == nil {
+		t.Fatalf("expected error when L2 is externally held")
+	}
+	if len(releaseOrder) != 1 || releaseOrder[0] != L1 {
+		t.Fatalf("releaseOrder on L2 failure = %v, want [L1]", releaseOrder)
 	}
 }
 
@@ -207,6 +423,94 @@ func TestHostLockPartialAcquireUnwinds(t *testing.T) {
 	}
 	quick.Release()
 }
+
+// TestHostLockCancelWaitingL4ReleasesReverseOrder proves that cancelling ctx
+// while waiting on L4 after acquiring L1, L2, L3 promptly returns
+// context.Canceled and releases L3 -> L2 -> L1 in strict reverse order.
+func TestHostLockCancelWaitingL4ReleasesReverseOrder(t *testing.T) {
+	paths := testPaths(t)
+	var mu sync.Mutex
+	var unlockOrder []Level
+	enteredL4 := make(chan struct{}, 1)
+
+	newFactory := func(path string) backup.Locker {
+		var lvl Level
+		switch path {
+		case paths.L1:
+			lvl = L1
+		case paths.L2:
+			lvl = L2
+		case paths.L3:
+			lvl = L3
+		case paths.L4:
+			lvl = L4
+		default:
+			t.Fatalf("unexpected lock path %q", path)
+		}
+		if lvl == L4 {
+			return &busyLocker{onTry: func() {
+				select {
+				case enteredL4 <- struct{}{}:
+				default:
+				}
+			}}
+		}
+		return &recordingFakeLocker{level: lvl, mu: &mu, order: &unlockOrder}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := Acquire(ctx, paths, AcquireOptions{
+			MaxWait:   func(Level) time.Duration { return 5 * time.Second },
+			NewLocker: newFactory,
+		}, L1, L2, L3, L4)
+		done <- err
+	}()
+
+	select {
+	case <-enteredL4:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Acquire never reached L4")
+	}
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Acquire did not return promptly after ctx cancel on L4")
+	}
+
+	want := []Level{L3, L2, L1}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(unlockOrder) != len(want) {
+		t.Fatalf("unlock order = %v, want %v", unlockOrder, want)
+	}
+	for i := range want {
+		if unlockOrder[i] != want[i] {
+			t.Fatalf("unlock order = %v, want %v", unlockOrder, want)
+		}
+	}
+}
+
+type busyLocker struct {
+	onTry func()
+}
+
+func (b *busyLocker) TryLock() error {
+	if b.onTry != nil {
+		b.onTry()
+	}
+	return errors.New("busy")
+}
+
+func (b *busyLocker) Unlock() error { return nil }
 
 // ---------------------------------------------------------------------------
 // Real cross-process flock contention, driven by pipes, not sleep.
