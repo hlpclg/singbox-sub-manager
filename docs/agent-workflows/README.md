@@ -4,7 +4,7 @@
 
 ## 读取路由
 
-- 编写计划或实施 Task：读取 [task-lifecycle.md](task-lifecycle.md) 和 [templates/acceptance-matrix.md](templates/acceptance-matrix.md)。
+- 编写计划或实施 Task：读取 [task-lifecycle.md](task-lifecycle.md)、[templates/acceptance-matrix.md](templates/acceptance-matrix.md) 和 [verification-gates.md](verification-gates.md)（容器环境与三级验证要求）。
 - 代码审查或修复审查发现：读取 [review-closure.md](review-closure.md)。
 - Task 交接或正式交付：读取 [verification-gates.md](verification-gates.md)。
 - 新会话交接：使用 [templates/handoff.md](templates/handoff.md)。
