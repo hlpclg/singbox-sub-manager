@@ -48,7 +48,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEST_DIR="$(mktemp -d)"
-FIXED_VERSION="v0.10.2"
+FIXED_VERSION="v0.11.0"
 MIN_NODE_VERSION="v0.10.0"
 
 pass=0

@@ -22,22 +22,33 @@ EOF
 }
 
 
-HY2_PORT="${HY2_PORT:-443}"
-NODE_NAME="${NODE_NAME:-AWS-HY2}"
-SNI="${SNI:-www.bing.com}"
-
 # Standard Directories
 BASE_DIR="/etc/singbox-sub-manager"
-CONFIG_ENV="$BASE_DIR/config.env"
-NODES_CONF="$BASE_DIR/nodes.conf"
-CERTS_DIR="$BASE_DIR/certs"
+NODES_CONF="${NODES_CONF:-$BASE_DIR/nodes.conf}"
+INSTALL_JSON="${INSTALL_JSON:-$BASE_DIR/install.json}"
 STATE_DIR="/var/lib/singbox-sub-manager"
-TOKEN_FILE="$STATE_DIR/token"
+TOKEN_FILE="${TOKEN_FILE:-$STATE_DIR/token}"
 MIGRATION_FILE="$STATE_DIR/migration-v0.2.done"
 LOG_DIR="/var/log/singbox-sub-manager"
 LOG_FILE="$LOG_DIR/installer.log"
-SUB_ROOT="/var/www/proxy-sub"
-LOCK_FILE="/run/lock/singbox-sub-manager.lock"
+SUB_ROOT="${SUB_ROOT:-/var/www/proxy-sub}"
+CADDYFILE_PATH="${CADDYFILE_PATH:-/etc/caddy/Caddyfile}"
+LEGACY_SINGBOX_CONF="${LEGACY_SINGBOX_CONF:-/etc/sing-box/config.json}"
+LEGACY_SINGBOX_UNIT="${LEGACY_SINGBOX_UNIT:-/etc/systemd/system/sing-box.service}"
+readonly PURE_CENTER_MIN_VERSION="v0.11.0"
+LOCK_FILE="${LOCK_FILE:-/run/lock/singbox-sub-manager.lock}"
+LOCK2_FILE="${LOCK2_FILE:-/run/lock/singbox-sub-manager-monitor.lock}"
+REALITY_LOCK_FILE="${REALITY_LOCK_FILE:-/run/lock/proxyctl-reality.lock}"
+HY2_LOCK_FILE="${HY2_LOCK_FILE:-/run/lock/proxyctl-hysteria2.lock}"
+L3_WAIT="${L3_WAIT:-10}"
+L4_WAIT="${L4_WAIT:-10}"
+SHOW_TIMEOUT="${SHOW_TIMEOUT:-15}"
+RESTORE_TIMEOUT="${RESTORE_TIMEOUT:-120}"
+ACTIVE_BG_PGID=""
+ACTIVE_PGID_FILE=""
+SIGNAL_SEEN=0
+REALITY_BASELINE_SNAPSHOT=""
+LOG_FILE_READY=0
 
 # v0.10 reverse-guard paths (spec §11.5, §11.2): a Reality node instance and
 # this subscription-center installer must never coexist on the same host,
@@ -50,6 +61,12 @@ REALITY_STATE_DIR="${REALITY_STATE_DIR:-/var/lib/proxyctl-reality}"
 REALITY_BIN_DIR="${REALITY_BIN_DIR:-/usr/local/lib/proxyctl-reality}"
 REALITY_TXN_DIR="${REALITY_TXN_DIR:-/var/lib/proxyctl-reality-txn}"
 REALITY_TOMB_GLOB="${REALITY_TOMB_GLOB:-/var/lib/.proxyctl-reality-txn.tomb-*}"
+HY2_UNIT_FILE="${HY2_UNIT_FILE:-/etc/systemd/system/proxyctl-hy2.service}"
+HY2_CONFIG_DIR="${HY2_CONFIG_DIR:-/etc/proxyctl-hy2}"
+HY2_STATE_DIR="${HY2_STATE_DIR:-/var/lib/proxyctl-hy2}"
+HY2_BIN_DIR="${HY2_BIN_DIR:-/usr/local/lib/proxyctl-hy2}"
+HY2_TXN_DIR="${HY2_TXN_DIR:-/var/lib/proxyctl-hy2-txn}"
+HY2_TOMB_GLOB="${HY2_TOMB_GLOB:-/var/lib/.proxyctl-hy2-txn.tomb-*}"
 PUBLISH_TXN_DIR="${PUBLISH_TXN_DIR:-/var/lib/singbox-sub-manager/publish}"
 PUBLISH_TOMB_GLOB="${PUBLISH_TOMB_GLOB:-/var/lib/singbox-sub-manager/.publish.tomb-*}"
 
@@ -67,12 +84,13 @@ CADDY_APT_BOOTSTRAP_ORIGINALS=()
 CADDY_APT_BOOTSTRAP_FILES=()
 PROXYCTL_BIN="${PROXYCTL_BIN:-/usr/local/bin/proxyctl}"
 PROXYCTL_REPOSITORY="${PROXYCTL_REPOSITORY:-hlpclg/singbox-sub-manager}"
-PROXYCTL_VERSION="${PROXYCTL_VERSION:-v0.10.2}"
+PROXYCTL_VERSION="${PROXYCTL_VERSION:-v0.11.0}"
 PROXYCTL_VALIDATED_BIN=""
 UPDATES_DIR="${UPDATES_DIR:-$STATE_DIR/updates}"
 BACKUPS_DIR="${BACKUPS_DIR:-$STATE_DIR/backups}"
 DOWNLOAD_TIMEOUT="${DOWNLOAD_TIMEOUT:-120}"
 HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-120}"
+PROBE_TIMEOUT="${PROBE_TIMEOUT:-10}"
 
 # 1. OS & Root Check. Each command runs this after parsing its own arguments,
 # so --help and argument errors still answer a non-root caller the way they
@@ -113,7 +131,8 @@ require_supported_os() {
 arch(){ case "$(uname -m)" in x86_64|amd64) echo amd64;; aarch64|arm64) echo arm64;; *) echo "ERROR: Unsupported architecture" >&2; exit 1;; esac; }
 
 prepare_runtime_dirs() {
-  mkdir -p "$BASE_DIR" "$CERTS_DIR" "$STATE_DIR" "$LOG_DIR" "$SUB_ROOT" "$TEMPLATE_DIR" "$EXAMPLES_DIR"
+  mkdir -p "$BASE_DIR" "$STATE_DIR" "$LOG_DIR" "$SUB_ROOT" "$TEMPLATE_DIR" "$EXAMPLES_DIR"
+  LOG_FILE_READY=1
 }
 
 # acquire_installer_lock keeps installs, upgrades and rollbacks from running
@@ -126,33 +145,130 @@ acquire_installer_lock() {
   fi
 }
 
-# reject_if_incompatible_host implements spec §11.5's reverse check: after
-# the installer lock is held, refuse install/update/rollback if this host
-# shows any trace of a Reality node instance (any asset from spec §5.1's
-# table, not the lock file), or a leftover publish transaction/tombstone.
-# Neither role may be established on a host the other has already claimed.
-reject_if_incompatible_host() {
-  local path
-  for path in "$REALITY_UNIT_FILE" "$REALITY_CONFIG_DIR" "$REALITY_STATE_DIR" "$REALITY_BIN_DIR" "$REALITY_TXN_DIR"; do
-    if [[ -e "$path" ]]; then
-      echo "ERROR: this host has Reality node instance traces ($path); refusing to install/update/rollback the subscription center here" >&2
-      exit 1
-    fi
-  done
-
-  local tomb
-  shopt -s nullglob
-  for tomb in $REALITY_TOMB_GLOB; do
-    shopt -u nullglob
-    echo "ERROR: a Reality node transaction tombstone exists ($tomb); refusing to install/update/rollback the subscription center here" >&2
+# acquire_monitor_lock takes L2 after L1 (spec §4.1: L1 -> L2) so install
+# serializes with backup, restore, monitor, publish, and merge.
+acquire_monitor_lock() {
+  exec 8> "$LOCK2_FILE"
+  if ! flock -w 30 8; then
+    exec 8>&-
+    echo "Another operation is in progress (recovery lock busy). Please wait." >&2
     exit 1
-  done
-  shopt -u nullglob
+  fi
+}
 
-  if [[ -e "$PUBLISH_TXN_DIR" ]]; then
+# probe_proxyctl_fd_handoff implements the 3-state capability probe for
+# restore/merge inherited-fd handoff:
+#   1. Exclude execution failures, timeouts, and unexpected exit codes first
+#      (even if complete help text was printed).
+#   2. Verify the subcommand's known usage anchor.
+#   3. Classify as "supported" (all required fd flags present), "legacy"
+#      (no fd flags present), or error (partial/unexpected output).
+# Prints "supported" or "legacy" to stdout and returns 0; returns 1 on probe error.
+probe_proxyctl_fd_handoff() {
+  local bin="$1" subcmd="$2" out="" rc=0
+  command -v timeout >/dev/null 2>&1 || return 1
+  [[ "${PROBE_TIMEOUT:-}" =~ ^[1-9][0-9]*$ ]] || return 1
+  out="$(timeout -s KILL "$PROBE_TIMEOUT" "$bin" "$subcmd" --help </dev/null 2>&1 8>&- 9>&-)" || rc=$?
+  case "$subcmd" in
+    restore)
+      [[ "$rc" -eq 0 ]] || return 1
+      [[ "$out" == *"usage: proxyctl restore"* ]] || return 1
+      if [[ "$out" == *"--l1-fd"* || "$out" == *"-l1-fd"* ]]; then
+        printf 'supported\n'
+      else
+        printf 'legacy\n'
+      fi
+      ;;
+    merge)
+      [[ "$rc" -eq 0 || "$rc" -eq 2 ]] || return 1
+      if [[ "$out" != *"Usage of merge:"* ]] && { [[ "$out" != *"-nodes"* ]] || [[ "$out" != *"-output"* ]]; }; then
+        return 1
+      fi
+      local has_l1=0 has_l2=0
+      [[ "$out" == *"-l1-fd"* ]] && has_l1=1
+      [[ "$out" == *"-l2-fd"* ]] && has_l2=1
+      if [[ "$has_l1" -eq 1 && "$has_l2" -eq 1 ]]; then
+        printf 'supported\n'
+      elif [[ "$has_l1" -eq 0 && "$has_l2" -eq 0 ]]; then
+        printf 'legacy\n'
+      else
+        return 1
+      fi
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+reap_active_bg() {
+  local real_pgid="" cpgid=""
+  if [[ -n "${ACTIVE_PGID_FILE:-}" && -f "$ACTIVE_PGID_FILE" ]]; then
+    real_pgid="$(tr -dc '0-9' < "$ACTIVE_PGID_FILE" 2>/dev/null || true)"
+    if [[ -n "$real_pgid" ]]; then
+      kill -KILL -- "-$real_pgid" 2>/dev/null || true
+    fi
+  fi
+  if [[ -n "${ACTIVE_BG_PGID:-}" ]]; then
+    while IFS= read -r cpgid; do
+      cpgid="${cpgid//[[:space:]]/}"
+      if [[ -n "$cpgid" && "$cpgid" =~ ^[0-9]+$ ]]; then
+        kill -KILL -- "-$cpgid" 2>/dev/null || true
+      fi
+    done < <(ps -o pgid= --ppid "$ACTIVE_BG_PGID" 2>/dev/null || true)
+    kill -KILL -- "-$ACTIVE_BG_PGID" 2>/dev/null || true
+    kill -KILL "$ACTIVE_BG_PGID" 2>/dev/null || true
+    wait "$ACTIVE_BG_PGID" 2>/dev/null || true
+    ACTIVE_BG_PGID=""
+  fi
+  if [[ -n "${ACTIVE_PGID_FILE:-}" && -f "$ACTIVE_PGID_FILE" ]]; then
+    real_pgid="$(tr -dc '0-9' < "$ACTIVE_PGID_FILE" 2>/dev/null || true)"
+    if [[ -n "$real_pgid" ]]; then
+      kill -KILL -- "-$real_pgid" 2>/dev/null || true
+    fi
+    rm -f -- "$ACTIVE_PGID_FILE"
+    ACTIVE_PGID_FILE=""
+  fi
+}
+
+# acquire_reality_lock takes L3 (fd 7) then L4 (fd 6) in monotonic order after
+# L1 (and L2 when held).
+acquire_reality_lock() {
+  local what="${1:-waiting for the node instance locks}"
+  if ! exec 7> "$REALITY_LOCK_FILE"; then
+    echo "ERROR: cannot open Reality instance lock file $REALITY_LOCK_FILE" >&2
+    return 1
+  fi
+  if ! flock -w "$L3_WAIT" 7; then
+    exec 7>&-
+    echo "ERROR: could not acquire Reality instance lock within ${L3_WAIT}s ($what)" >&2
+    return 1
+  fi
+  if ! exec 6> "$HY2_LOCK_FILE"; then
+    exec 7>&-
+    echo "ERROR: cannot open Hysteria2 instance lock file $HY2_LOCK_FILE" >&2
+    return 1
+  fi
+  if ! flock -w "$L4_WAIT" 6; then
+    exec 6>&- 7>&-
+    echo "ERROR: could not acquire Hysteria2 instance lock within ${L4_WAIT}s ($what)" >&2
+    return 1
+  fi
+}
+
+# release_reality_lock releases L4 (fd 6) then L3 (fd 7) in strict LIFO order.
+release_reality_lock() {
+  exec 6>&- 7>&-
+}
+
+# require_no_publish_txn unconditionally refuses to proceed when a leftover
+# publish transaction or tombstone exists, even if no Reality instance exists.
+require_no_publish_txn() {
+  if [[ -e "$PUBLISH_TXN_DIR" || -L "$PUBLISH_TXN_DIR" ]]; then
     echo "ERROR: a leftover publish transaction exists ($PUBLISH_TXN_DIR); run 'proxyctl node publish --recover' first" >&2
     exit 1
   fi
+  local tomb
   shopt -s nullglob
   for tomb in $PUBLISH_TOMB_GLOB; do
     shopt -u nullglob
@@ -162,30 +278,860 @@ reject_if_incompatible_host() {
   shopt -u nullglob
 }
 
+require_no_pending_reality_txn() {
+  if [[ -e "$REALITY_TXN_DIR" || -L "$REALITY_TXN_DIR" ]]; then
+    echo "ERROR: an unfinished Reality instance transaction exists ($REALITY_TXN_DIR); run 'sudo proxyctl node service recover' first" >&2
+    return 1
+  fi
+  local tomb
+  shopt -s nullglob
+  for tomb in $REALITY_TOMB_GLOB; do
+    shopt -u nullglob
+    echo "ERROR: a Reality node transaction tombstone exists ($tomb); run 'sudo proxyctl node service recover' first" >&2
+    return 1
+  done
+  shopt -u nullglob
+  if [[ -e "$HY2_TXN_DIR" || -L "$HY2_TXN_DIR" ]]; then
+    echo "ERROR: an unfinished Hysteria2 instance transaction exists ($HY2_TXN_DIR); run 'sudo proxyctl node service recover --type hysteria2' first" >&2
+    return 1
+  fi
+  shopt -s nullglob
+  for tomb in $HY2_TOMB_GLOB; do
+    shopt -u nullglob
+    echo "ERROR: a Hysteria2 node transaction tombstone exists ($tomb); run 'sudo proxyctl node service recover --type hysteria2' first" >&2
+    return 1
+  done
+  shopt -u nullglob
+}
+
+# detect_subscription_center_role prints yes, no, or uncertain, matching
+# internal/role.DetectSubscriptionCenter (spec §4.2).
+detect_subscription_center_role() {
+  if [[ ! -e "$INSTALL_JSON" && ! -L "$INSTALL_JSON" && \
+        ! -e "$TOKEN_FILE" && ! -L "$TOKEN_FILE" && \
+        ! -e "$NODES_CONF" && ! -L "$NODES_CONF" ]]; then
+    printf 'no\n'
+    return 0
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    printf 'uncertain\n'
+    return 0
+  fi
+  python3 - "$INSTALL_JSON" "$NODES_CONF" <<'PY'
+import json, os, re, sys
+
+install_json, nodes_conf = sys.argv[1], sys.argv[2]
+try:
+    with open(install_json, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        print("uncertain")
+        sys.exit(0)
+    domain = data.get("domain")
+    sub_root = data.get("subscription_root")
+    token_file = data.get("token_file")
+    if not isinstance(domain, str) or not domain:
+        print("uncertain")
+        sys.exit(0)
+    if not isinstance(sub_root, str) or not os.path.isabs(sub_root) or not os.path.isdir(sub_root):
+        print("uncertain")
+        sys.exit(0)
+    if not isinstance(token_file, str) or not token_file:
+        print("uncertain")
+        sys.exit(0)
+    with open(token_file, "r", encoding="utf-8") as tf:
+        tok = tf.read().strip()
+    if not re.match(r"^[A-Za-z0-9_-]{16,128}$", tok):
+        print("uncertain")
+        sys.exit(0)
+    if not os.path.isfile(nodes_conf):
+        print("uncertain")
+        sys.exit(0)
+    print("yes")
+except Exception:
+    print("uncertain")
+PY
+}
+
+require_subscription_center_role() {
+  local role
+  role="$(detect_subscription_center_role)"
+  if [[ "$role" != "yes" ]]; then
+    echo "ERROR: this host is not a valid subscription center (role=$role); refusing to run update/rollback here" >&2
+    return 1
+  fi
+}
+
+reality_roots() {
+  printf '%s\n' "$REALITY_STATE_DIR" "$REALITY_CONFIG_DIR" "$REALITY_UNIT_FILE" "$REALITY_BIN_DIR"
+}
+
+hy2_roots() {
+  printf '%s\n' "$HY2_STATE_DIR" "$HY2_CONFIG_DIR" "$HY2_UNIT_FILE" "$HY2_BIN_DIR"
+}
+
+all_instance_roots() {
+  reality_roots
+  hy2_roots
+}
+
+reality_assets_absent() {
+  local root
+  while IFS= read -r root; do
+    if [[ -e "$root" || -L "$root" ]]; then
+      return 1
+    fi
+  done < <(reality_roots)
+  return 0
+}
+
+hy2_assets_absent() {
+  local root
+  while IFS= read -r root; do
+    if [[ -e "$root" || -L "$root" ]]; then
+      return 1
+    fi
+  done < <(hy2_roots)
+  return 0
+}
+
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  else
+    return 1
+  fi
+}
+
+snapshot_reality_assets() {
+  local root listing path meta extra
+  while IFS= read -r root; do
+    printf 'ROOT %s\n' "$root"
+    if [[ ! -e "$root" && ! -L "$root" ]]; then
+      printf 'ABSENT\n'
+      continue
+    fi
+    listing="$(find -P "$root" 2>/dev/null | LC_ALL=C sort)" || return 1
+    while IFS= read -r path; do
+      meta="$(stat -c '%F|%u:%g|%a' -- "$path" 2>/dev/null)" || return 1
+      extra=""
+      if [[ -L "$path" ]]; then
+        extra="$(readlink -n -- "$path" | sha256_stdin)" || return 1
+      elif [[ -f "$path" ]]; then
+        extra="$(sha256_file "$path")" || return 1
+      fi
+      printf '%s|%s|%s\n' "$path" "$meta" "$extra"
+    done <<<"$listing"
+  done < <(all_instance_roots)
+}
+
+# check_reality_cohost_guard validates Reality instance state and listen_port
+# for install-proxy.sh install (spec §4.2 #2).
+check_reality_cohost_guard() {
+  if reality_assets_absent; then
+    return 0
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "ERROR: python3 is required to inspect existing Reality instance state" >&2
+    return 1
+  fi
+  python3 - "$REALITY_UNIT_FILE" "$REALITY_CONFIG_DIR" "$REALITY_STATE_DIR" "$REALITY_BIN_DIR" <<'PY'
+import hashlib, json, os, stat, sys
+
+unit_file, config_dir, state_dir, bin_dir = sys.argv[1:5]
+
+def fail(msg):
+    sys.stderr.write(f"ERROR: {msg}\n")
+    sys.exit(1)
+
+def lstat_opt(p):
+    try:
+        return os.lstat(p)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        fail(f"cannot inspect {p}: {e}")
+
+st_unit = lstat_opt(unit_file)
+st_cfg = lstat_opt(config_dir)
+st_state = lstat_opt(state_dir)
+st_bin = lstat_opt(bin_dir)
+
+if st_unit is None and st_cfg is None and st_state is None and st_bin is None:
+    sys.exit(0)
+
+if st_state is None or not stat.S_ISDIR(st_state.st_mode) or stat.S_ISLNK(st_state.st_mode):
+    fail(f"inconsistent Reality instance assets (missing or invalid {state_dir})")
+
+manifest_path = os.path.join(state_dir, "manifest.json")
+secrets_path = os.path.join(state_dir, "secrets.json")
+instance_path = os.path.join(state_dir, "instance.json")
+
+for p in (manifest_path, secrets_path, instance_path):
+    st = lstat_opt(p)
+    if st is None or not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        fail(f"inconsistent Reality instance assets (missing or non-regular {p})")
+
+try:
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        manifest = json.load(f)
+except Exception as e:
+    fail(f"cannot parse Reality manifest {manifest_path}: {e}")
+
+if not isinstance(manifest, dict) or manifest.get("schema") != 1:
+    fail("inconsistent Reality manifest schema")
+mstate = manifest.get("state")
+entries = manifest.get("entries")
+if mstate not in ("installed", "uninstalled") or not isinstance(entries, list) or len(entries) == 0:
+    fail(f"inconsistent Reality manifest state ({mstate})")
+
+for e in entries:
+    if not isinstance(e, dict) or e.get("path") == manifest_path:
+        fail("invalid Reality manifest entry")
+
+def validate_entry(e):
+    path = e.get("path")
+    mode = e.get("mode")
+    uid = e.get("uid")
+    gid = e.get("gid")
+    sha = e.get("sha256", "")
+    schema = e.get("schema", 0)
+    if not isinstance(path, str) or not path:
+        fail("manifest entry missing path")
+    if sha and schema:
+        fail(f"manifest entry {path} has conflicting sha256 and schema")
+    st = lstat_opt(path)
+    if st is None or stat.S_ISLNK(st.st_mode):
+        fail(f"inconsistent Reality asset: {path} missing or symlink")
+    if stat.S_IMODE(st.st_mode) != mode:
+        fail(f"inconsistent Reality asset: {path} mode mismatch")
+    if st.st_uid != uid or st.st_gid != gid:
+        fail(f"inconsistent Reality asset: {path} owner mismatch")
+    if not sha and not schema:
+        if not stat.S_ISDIR(st.st_mode):
+            fail(f"inconsistent Reality asset: {path} is not a directory")
+    elif sha:
+        if not stat.S_ISREG(st.st_mode):
+            fail(f"inconsistent Reality asset: {path} is not a regular file")
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        if h.hexdigest() != sha.lower():
+            fail(f"inconsistent Reality asset: {path} sha256 mismatch")
+    else:
+        if schema != 1 or not stat.S_ISREG(st.st_mode):
+            fail(f"inconsistent Reality asset: {path} invalid dynamic entry")
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                doc = json.load(f)
+        except Exception as exc:
+            fail(f"inconsistent Reality asset: {path} unparseable JSON: {exc}")
+        if not isinstance(doc, dict) or doc.get("schema") != 1:
+            fail(f"inconsistent Reality asset: {path} invalid schema")
+
+if mstate == "installed":
+    if st_unit is None or not stat.S_ISREG(st_unit.st_mode) or stat.S_ISLNK(st_unit.st_mode):
+        fail("inconsistent Reality instance: unit file missing or invalid")
+    if st_cfg is None or not stat.S_ISDIR(st_cfg.st_mode) or stat.S_ISLNK(st_cfg.st_mode):
+        fail("inconsistent Reality instance: config dir missing or invalid")
+    if st_bin is None or not stat.S_ISDIR(st_bin.st_mode) or stat.S_ISLNK(st_bin.st_mode):
+        fail("inconsistent Reality instance: bin dir missing or invalid")
+    for e in entries:
+        validate_entry(e)
+else:
+    if st_unit is not None or st_cfg is not None or st_bin is not None:
+        fail("inconsistent Reality instance: uninstalled state still has unit/config/bin assets")
+    by_path = {e.get("path"): e for e in entries if isinstance(e, dict)}
+    for req in (secrets_path, instance_path):
+        ent = by_path.get(req)
+        if ent is None or ent.get("sha256") or ent.get("schema") != 1:
+            fail(f"inconsistent Reality instance: missing dynamic manifest entry for {req}")
+        validate_entry(ent)
+
+try:
+    with open(secrets_path, "r", encoding="utf-8") as f:
+        sec = json.load(f)
+    if not isinstance(sec, dict) or sec.get("schema") != 1 or not all(
+        isinstance(sec.get(k), str) and sec.get(k) for k in ("uuid", "private_key", "short_id")
+    ):
+        fail("inconsistent Reality secrets.json")
+except SystemExit:
+    raise
+except Exception as e:
+    fail(f"cannot read Reality secrets.json: {e}")
+
+try:
+    with open(instance_path, "r", encoding="utf-8") as f:
+        inst = json.load(f)
+except Exception as e:
+    fail(f"cannot read Reality instance.json: {e}")
+
+if not isinstance(inst, dict) or inst.get("schema") != 1:
+    fail("inconsistent Reality instance.json schema")
+if not all(isinstance(inst.get(k), str) and inst.get(k) for k in ("name", "server", "sni")):
+    fail("inconsistent Reality instance.json fields")
+port = inst.get("listen_port")
+if isinstance(port, bool) or not isinstance(port, int) or port < 1 or port > 65535:
+    fail("cannot determine trusted Reality listen_port from instance.json")
+if port in (80, 443):
+    fail(f"existing Reality instance uses port {port}, which conflicts with subscription center ports 80/443")
+PY
+}
+
+# reject_if_incompatible_host implements spec §4.2 #2 for install-proxy.sh install:
+# unconditional publish txn protection, reject StatusUncertain center role,
+# reject unfinished Reality txn/tombstone, reject inconsistent or 80/443
+# Reality instances, and allow valid non-80/443 Reality co-hosting.
+# check_hy2_cohost_guard validates standalone Hysteria2 instance state for
+# install-proxy.sh install (spec §4.2 / §6.1): rejects Inconsistent assets,
+# allows clean Installed / UninstalledKeepIdentity coexistence (UDP does not
+# conflict with subscription-center TCP 80/443).
+check_hy2_cohost_guard() {
+  if hy2_assets_absent; then
+    return 0
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "ERROR: python3 is required to inspect existing Hysteria2 instance state" >&2
+    return 1
+  fi
+  python3 - "$HY2_UNIT_FILE" "$HY2_CONFIG_DIR" "$HY2_STATE_DIR" "$HY2_BIN_DIR" <<'PY'
+import hashlib, json, os, stat, sys
+
+unit_file, config_dir, state_dir, bin_dir = sys.argv[1:5]
+
+def fail(msg):
+    sys.stderr.write(f"ERROR: {msg}\n")
+    sys.exit(1)
+
+def lstat_opt(p):
+    try:
+        return os.lstat(p)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        fail(f"cannot inspect {p}: {e}")
+
+st_unit = lstat_opt(unit_file)
+st_cfg = lstat_opt(config_dir)
+st_state = lstat_opt(state_dir)
+st_bin = lstat_opt(bin_dir)
+
+if st_unit is None and st_cfg is None and st_state is None and st_bin is None:
+    sys.exit(0)
+
+if st_state is None or not stat.S_ISDIR(st_state.st_mode) or stat.S_ISLNK(st_state.st_mode):
+    fail(f"inconsistent Hysteria2 instance assets (missing or invalid {state_dir})")
+
+manifest_path = os.path.join(state_dir, "manifest.json")
+secrets_path = os.path.join(state_dir, "secrets.json")
+instance_path = os.path.join(state_dir, "instance.json")
+
+st_man = lstat_opt(manifest_path)
+if st_man is None or not stat.S_ISREG(st_man.st_mode) or stat.S_ISLNK(st_man.st_mode):
+    fail(f"inconsistent Hysteria2 instance assets (missing or invalid {manifest_path})")
+if stat.S_IMODE(st_man.st_mode) != 0o600:
+    fail(f"inconsistent Hysteria2 manifest mode on {manifest_path} (want 0600)")
+
+try:
+    with open(manifest_path, "rb") as f:
+        man = json.load(f)
+except Exception as e:
+    fail(f"invalid Hysteria2 manifest {manifest_path}: {e}")
+
+if not isinstance(man, dict) or man.get("schema") != 1:
+    fail("unsupported Hysteria2 manifest schema")
+
+state = man.get("state")
+if state not in ("installed", "uninstalled"):
+    fail(f"unknown Hysteria2 manifest state: {state!r}")
+
+entries = man.get("entries")
+if not isinstance(entries, list) or not entries:
+    fail("Hysteria2 manifest has no entries")
+
+seen = set()
+for e in entries:
+    if not isinstance(e, dict) or not e.get("path"):
+        fail("invalid Hysteria2 manifest entry")
+    p = e["path"]
+    if p in seen:
+        fail(f"duplicate Hysteria2 manifest entry: {p}")
+    seen.add(p)
+    sha = e.get("sha256", "")
+    sch = e.get("schema", 0)
+    if sha and sch:
+        fail(f"conflicting Hysteria2 manifest entry: {p}")
+    st = lstat_opt(p)
+    if st is None or stat.S_ISLNK(st.st_mode):
+        fail(f"missing or symlinked Hysteria2 asset: {p}")
+    if not sha and not sch:
+        if not stat.S_ISDIR(st.st_mode):
+            fail(f"expected directory for Hysteria2 asset: {p}")
+    else:
+        if not stat.S_ISREG(st.st_mode):
+            fail(f"expected regular file for Hysteria2 asset: {p}")
+    if stat.S_IMODE(st.st_mode) != e.get("mode"):
+        fail(f"mode mismatch on Hysteria2 asset: {p}")
+    if st.st_uid != e.get("uid") or st.st_gid != e.get("gid"):
+        fail(f"owner mismatch on Hysteria2 asset: {p}")
+    if sha:
+        with open(p, "rb") as f:
+            got = hashlib.sha256(f.read()).hexdigest()
+        if got != sha:
+            fail(f"sha256 mismatch on Hysteria2 asset: {p}")
+    elif sch:
+        if sch != 1:
+            fail(f"unsupported dynamic file schema on Hysteria2 asset: {p}")
+        try:
+            with open(p, "rb") as f:
+                obj = json.load(f)
+        except Exception as exc:
+            fail(f"invalid dynamic JSON on Hysteria2 asset {p}: {exc}")
+        if p == secrets_path:
+            if not isinstance(obj, dict) or obj.get("schema") != 1 or not obj.get("password") or not obj.get("obfs_password"):
+                fail("invalid Hysteria2 secrets.json")
+        elif p == instance_path:
+            port = obj.get("listen_port") if isinstance(obj, dict) else None
+            sport = obj.get("selfcheck_port") if isinstance(obj, dict) else None
+            if (not isinstance(obj, dict) or obj.get("schema") != 1 or not obj.get("name") or
+                not obj.get("server") or not obj.get("sni") or
+                not isinstance(port, int) or port < 1 or port > 65535 or
+                not isinstance(sport, int) or sport < 1 or sport > 65535):
+                fail("invalid Hysteria2 instance.json")
+
+if state == "installed":
+    cur = man.get("singbox_current", "")
+    if not cur or "/" in cur or "\\" in cur or cur in (".", ".."):
+        fail("Hysteria2 manifest missing valid singbox_current")
+    bin_path = os.path.join(bin_dir, "versions", cur, "sing-box")
+    cfg_path = os.path.join(config_dir, "config.json")
+    cert_dir = os.path.join(config_dir, "certs")
+    cert_path = os.path.join(cert_dir, "server.crt")
+    key_path = os.path.join(cert_dir, "server.key")
+    required = [unit_file, config_dir, cfg_path, cert_dir, cert_path, key_path, state_dir, secrets_path, instance_path, bin_dir, bin_path]
+    for req in required:
+        if req not in seen:
+            fail(f"Hysteria2 manifest missing required installed asset: {req}")
+else:
+    for req in (state_dir, secrets_path, instance_path):
+        if req not in seen:
+            fail(f"Hysteria2 manifest missing required keep-identity asset: {req}")
+    for forb in (unit_file, config_dir, bin_dir):
+        if lstat_opt(forb) is not None:
+            fail(f"unexpected leftover Hysteria2 asset in uninstalled state: {forb}")
+PY
+}
+
+reject_if_incompatible_host() {
+  require_no_publish_txn
+  local role
+  role="$(detect_subscription_center_role)"
+  if [[ "$role" == "uncertain" ]]; then
+    echo "ERROR: subscription-center host role is uncertain; repair or clean partial center files before installing" >&2
+    exit 1
+  fi
+  require_no_pending_reality_txn || exit 1
+  check_reality_cohost_guard || exit 1
+  check_hy2_cohost_guard || exit 1
+}
+
+# run_service_show_check runs `<cand> node service show [extra args...]` in an
+# isolated session/process group with closed lock fds and a hard SHOW_TIMEOUT.
+run_service_show_check() {
+  local cand="$1" label="$2"
+  shift 2
+  local timeout_cmd rc=0 prev_int prev_term
+  [[ "${SHOW_TIMEOUT:-}" =~ ^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$ ]] || { echo "ERROR: invalid SHOW_TIMEOUT (${SHOW_TIMEOUT:-})" >&2; return 1; }
+  command -v setsid >/dev/null 2>&1 || { echo "ERROR: setsid is required for $label compatibility check" >&2; return 1; }
+  if ! timeout_cmd="$(command -v gnutimeout || command -v timeout)" ||
+    [[ "$("$timeout_cmd" --version 2>/dev/null)" != *"GNU coreutils"* ]]; then
+    echo "ERROR: GNU timeout is required for $label compatibility check" >&2
+    return 1
+  fi
+
+  local had_monitor=0
+  [[ "$-" == *m* ]] && had_monitor=1
+  prev_int="$(trap -p INT)"
+  prev_term="$(trap -p TERM)"
+  ACTIVE_PGID_FILE="$(mktemp "/tmp/.proxyctl-show-pgid.XXXXXX")"
+  SIGNAL_SEEN=0
+  trap 'SIGNAL_SEEN=1' INT TERM
+  set +m
+  # shellcheck disable=SC2016
+  setsid --wait sh -c 'printf "%s\n" "$$" > "$1"; shift; exec "$@"' _ "$ACTIVE_PGID_FILE" \
+    "$timeout_cmd" -s KILL "$SHOW_TIMEOUT" "$cand" node service show "$@" >/dev/null 6>&- 7>&- 8>&- 9>&- </dev/null &
+  ACTIVE_BG_PGID=$!
+  [[ "$had_monitor" -eq 1 ]] && set -m
+  trap 'reap_active_bg; SIGNAL_SEEN=1' INT TERM
+  if [[ "$SIGNAL_SEEN" -ne 0 ]]; then
+    reap_active_bg
+    rc=130
+  else
+    wait "$ACTIVE_BG_PGID" || rc=$?
+    ACTIVE_BG_PGID=""
+    rm -f -- "$ACTIVE_PGID_FILE"
+    ACTIVE_PGID_FILE=""
+    if [[ "$SIGNAL_SEEN" -ne 0 ]]; then
+      rc=130
+    fi
+  fi
+  if [[ -n "$prev_int" ]]; then eval "$prev_int"; else trap - INT; fi
+  if [[ -n "$prev_term" ]]; then eval "$prev_term"; else trap - TERM; fi
+
+  if [[ "$rc" -ne 0 ]]; then
+    if [[ "$rc" -eq 130 ]]; then
+      echo "ERROR: $label compatibility check interrupted by signal; nothing was replaced" >&2
+    elif [[ "$rc" -eq 124 || "$rc" -eq 137 ]]; then
+      echo "ERROR: $label compatibility check timed out after ${SHOW_TIMEOUT}s; nothing was replaced" >&2
+    else
+      echo "ERROR: $label compatibility check failed with exit code $rc; nothing was replaced" >&2
+    fi
+    return "$rc"
+  fi
+  return 0
+}
+
+run_reality_show_check() {
+  run_service_show_check "$1" "Reality"
+}
+
+run_hy2_show_check() {
+  run_service_show_check "$1" "Hysteria2" --type hysteria2
+}
+
+# compat_check_reality_candidate executes the unified spec §4.2 / §4.3
+# compatibility gate for candidate binary $1 (mode: "install" or "center"). On
+# success, L3 (fd 7) and L4 (fd 6) remain held and REALITY_BASELINE_SNAPSHOT
+# holds the verified baseline across both Reality and Hysteria2 roots.
+compat_check_reality_candidate() {
+  local cand="$1" mode="${2:-center}" after rc=0 has_reality=0 has_hy2=0 role_before="" role_after=""
+  acquire_reality_lock "before compatibility check" || return 1
+  if ! require_no_pending_reality_txn; then
+    release_reality_lock
+    return 1
+  fi
+  role_before="$(detect_subscription_center_role)"
+  REALITY_BASELINE_SNAPSHOT="$(snapshot_reality_assets)" || {
+    release_reality_lock
+    echo "ERROR: cannot snapshot node instance assets before compatibility check" >&2
+    return 1
+  }
+  if ! reality_assets_absent; then
+    has_reality=1
+  fi
+  if ! hy2_assets_absent; then
+    has_hy2=1
+  fi
+  if [[ "$has_reality" -eq 0 && "$has_hy2" -eq 0 ]]; then
+    return 0
+  fi
+
+  release_reality_lock
+  if [[ "$has_reality" -eq 1 ]]; then
+    run_reality_show_check "$cand" || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+      return "$rc"
+    fi
+  fi
+  if [[ "$has_hy2" -eq 1 ]]; then
+    run_hy2_show_check "$cand" || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+      return "$rc"
+    fi
+  fi
+
+  acquire_reality_lock "after compatibility check" || return 1
+  role_after="$(detect_subscription_center_role)"
+  if [[ "$role_after" != "$role_before" ]]; then
+    release_reality_lock
+    echo "ERROR: subscription-center role changed during compatibility check ($role_before -> $role_after); nothing was replaced" >&2
+    return 1
+  fi
+  if [[ "$mode" == "center" ]]; then
+    if ! require_subscription_center_role; then
+      release_reality_lock
+      return 1
+    fi
+  else
+    if ! ( reject_if_incompatible_host ); then
+      release_reality_lock
+      return 1
+    fi
+  fi
+  if ! require_no_pending_reality_txn; then
+    release_reality_lock
+    return 1
+  fi
+  after="$(snapshot_reality_assets)" || {
+    release_reality_lock
+    echo "ERROR: cannot snapshot node instance assets after compatibility check" >&2
+    return 1
+  }
+  if [[ "$after" != "$REALITY_BASELINE_SNAPSHOT" ]]; then
+    release_reality_lock
+    echo "ERROR: node instance assets changed during compatibility check; nothing was replaced" >&2
+    return 1
+  fi
+  return 0
+}
+
+# version_ge_semver returns 0 iff both $1 and $2 are strict numeric vX.Y.Z
+# tags and $1 >= $2.
+version_ge_semver() {
+  local ver="$1" min="$2"
+  local re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+  [[ "$ver" =~ $re ]] || return 1
+  local v1="${BASH_REMATCH[1]}" v2="${BASH_REMATCH[2]}" v3="${BASH_REMATCH[3]}"
+  [[ "$min" =~ $re ]] || return 1
+  local m1="${BASH_REMATCH[1]}" m2="${BASH_REMATCH[2]}" m3="${BASH_REMATCH[3]}"
+  if (( v1 != m1 )); then (( v1 > m1 )); return $?; fi
+  if (( v2 != m2 )); then (( v2 > m2 )); return $?; fi
+  (( v3 >= m3 ))
+}
+
+# require_no_legacy_singbox enforces spec §5.1's hard precondition: refuse
+# pure-center install or update while legacy sing-box config or systemd unit
+# still exist, printing the one-shot migration cleanup command.
+require_no_legacy_singbox() {
+  if [[ -e "$LEGACY_SINGBOX_CONF" || -L "$LEGACY_SINGBOX_CONF" || -e "$LEGACY_SINGBOX_UNIT" || -L "$LEGACY_SINGBOX_UNIT" ]]; then
+    echo "ERROR: legacy sing-box service or config detected ($LEGACY_SINGBOX_CONF / $LEGACY_SINGBOX_UNIT)." >&2
+    echo "Clean up legacy sing-box first before installing or updating a pure subscription center:" >&2
+    echo "  sudo systemctl disable --now sing-box && sudo rm -f /etc/systemd/system/sing-box.service /etc/sing-box/config.json && sudo systemctl daemon-reload" >&2
+    return 1
+  fi
+  return 0
+}
+
+# install_json_is_pure_center returns 0 iff INSTALL_JSON parses as JSON with
+# "mode" == "center".
+install_json_is_pure_center() {
+  [[ -f "$INSTALL_JSON" ]] || return 1
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 - "$INSTALL_JSON" <<'PY' >/dev/null 2>&1
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    data = json.load(f)
+if not isinstance(data, dict) or data.get("mode") != "center":
+    sys.exit(1)
+PY
+}
+
+# caddyfile_has_health_route lexes a complete Caddyfile (preserving multi-line
+# double-quoted and backtick strings and stripping unquoted # comments) and
+# returns 0 only when an actual route or path matcher directive matches
+# /.well-known/proxyctl-health.
+caddyfile_has_health_route() {
+  local path="$1"
+  [[ -f "$path" ]] || return 1
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 - "$path" <<'PY' >/dev/null 2>&1
+import sys
+
+HEALTH = "/.well-known/proxyctl-health"
+ROUTE_DIRS = {"handle", "handle_path", "route", "respond", "redir", "reverse_proxy", "file_server"}
+
+def lex_lines(content):
+    lines = []
+    line = []
+    cur = []
+    quote = ""
+    in_token = False
+    in_comment = False
+    i = 0
+    n = len(content)
+    while i < n:
+        ch = content[i]
+        if in_comment:
+            if ch == "\n":
+                in_comment = False
+                if in_token:
+                    line.append("".join(cur))
+                    cur = []
+                    in_token = False
+                if line:
+                    lines.append(line)
+                    line = []
+        elif quote:
+            if quote == '"' and ch == "\\" and i + 1 < n:
+                i += 1
+                cur.append(content[i])
+            elif ch == quote:
+                quote = ""
+                line.append("".join(cur))
+                cur = []
+                in_token = False
+            else:
+                cur.append(ch)
+        elif ch == "#":
+            if in_token:
+                line.append("".join(cur))
+                cur = []
+                in_token = False
+            in_comment = True
+        elif ch in ('"', '`') and not in_token:
+            quote = ch
+            in_token = True
+        elif ch == "\n":
+            if in_token:
+                line.append("".join(cur))
+                cur = []
+                in_token = False
+            if line:
+                lines.append(line)
+                line = []
+        elif ch in (" ", "\t", "\r"):
+            if in_token:
+                line.append("".join(cur))
+                cur = []
+                in_token = False
+        else:
+            cur.append(ch)
+            in_token = True
+        i += 1
+    if in_token:
+        line.append("".join(cur))
+    if line:
+        lines.append(line)
+    return lines
+
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    content = f.read()
+
+for toks in lex_lines(content):
+    if len(toks) < 2:
+        continue
+    d = toks[0]
+    if d in ROUTE_DIRS and toks[1] == HEALTH:
+        sys.exit(0)
+    if d == "path" and HEALTH in toks[1:]:
+        sys.exit(0)
+    if d.startswith("@") and len(toks) >= 3 and toks[1] == "path" and HEALTH in toks[2:]:
+        sys.exit(0)
+sys.exit(1)
+PY
+}
+
+# require_pure_center_migrated enforces spec §4.2 item 3 for `update`:
+# install.json has mode=="center", Caddyfile contains /.well-known/proxyctl-health,
+# and neither legacy sing-box config nor systemd unit exists.
+require_pure_center_migrated() {
+  require_no_legacy_singbox || return 1
+  if ! install_json_is_pure_center; then
+    echo "ERROR: this subscription center has not been migrated to pure-center mode (install.json missing \"mode\": \"center\")." >&2
+    echo "Re-run 'sudo ./install-proxy.sh <domain> [email]' to complete the one-shot pure-center migration before updating." >&2
+    return 1
+  fi
+  if ! caddyfile_has_health_route "$CADDYFILE_PATH"; then
+    echo "ERROR: $CADDYFILE_PATH is missing the /.well-known/proxyctl-health route required by pure-center mode." >&2
+    echo "Re-run 'sudo ./install-proxy.sh <domain> [email]' to refresh Caddyfile before updating." >&2
+    return 1
+  fi
+  return 0
+}
+
+# health_json_only_uninitialized_warn returns 0 iff $1 is valid proxyctl health
+# JSON with a non-empty checks array where every non-pass entry has
+# status=="warn" and code=="uninitialized_subscription" (spec §5.3).
+health_json_only_uninitialized_warn() {
+  local raw="$1"
+  [[ -n "$raw" ]] || return 1
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 - "$raw" <<'PY' >/dev/null 2>&1
+import json, sys
+try:
+    data = json.loads(sys.argv[1])
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+checks = data.get("checks")
+if not isinstance(checks, list) or len(checks) == 0:
+    sys.exit(1)
+saw_uninit = False
+for c in checks:
+    if not isinstance(c, dict):
+        sys.exit(1)
+    st = c.get("status")
+    if st == "pass":
+        continue
+    if st == "warn" and c.get("code") == "uninitialized_subscription":
+        saw_uninit = True
+        continue
+    sys.exit(1)
+sys.exit(0 if saw_uninit else 1)
+PY
+}
+
+# nodes_conf_has_enabled_nodes returns 0 iff $1 contains at least one enabled
+# node (supports both sectioned and legacy formats).
+nodes_conf_has_enabled_nodes() {
+  local file="$1"
+  [[ -f "$file" ]] || return 1
+  if ! grep -Eqv '^[[:space:]]*(#|$)' "$file"; then
+    return 1
+  fi
+  if ! nodes_conf_is_sectioned "$file"; then
+    return 0
+  fi
+  awk '
+    /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+    /^[[:space:]]*\[.*\][[:space:]]*$/ {
+      if (in_sec && enabled) found = 1
+      in_sec = 1
+      enabled = 1
+      next
+    }
+    in_sec && /^[[:space:]]*ENABLED[[:space:]]*=/ {
+      val = $0
+      sub(/^[[:space:]]*ENABLED[[:space:]]*=[[:space:]]*/, "", val)
+      sub(/[[:space:]]*$/, "", val)
+      if (tolower(val) == "false") enabled = 0
+      else enabled = 1
+    }
+    END {
+      if (in_sec && enabled) found = 1
+      exit(found ? 0 : 1)
+    }
+  ' "$file"
+}
+
+install_preflight() {
+  require_root
+  require_supported_os
+  acquire_installer_lock
+  acquire_monitor_lock
+  require_no_legacy_singbox || exit 1
+  reject_if_incompatible_host
+}
+
 installer_preflight() {
   require_root
   require_supported_os
-  prepare_runtime_dirs
   acquire_installer_lock
-  reject_if_incompatible_host
+  require_no_publish_txn
+  require_subscription_center_role || exit 1
+  prepare_runtime_dirs
 }
 
 log() {
   local msg="$1"
   echo -e "\n>>> $msg"
-  echo -e ">>> $msg" >> "$LOG_FILE"
+  if [[ "${LOG_FILE_READY:-0}" -eq 1 && -d "$LOG_DIR" ]]; then echo -e ">>> $msg" >> "$LOG_FILE"; fi
 }
 
 log_warn() {
   local msg="$1"
   echo -e "WARN: $msg" >&2
-  echo -e "WARN: $msg" >> "$LOG_FILE"
+  if [[ "${LOG_FILE_READY:-0}" -eq 1 && -d "$LOG_DIR" ]]; then echo -e "WARN: $msg" >> "$LOG_FILE"; fi
 }
 
 log_error() {
   local msg="$1"
   echo -e "ERROR: $msg" >&2
-  echo -e "ERROR: $msg" >> "$LOG_FILE"
+  if [[ "${LOG_FILE_READY:-0}" -eq 1 && -d "$LOG_DIR" ]]; then echo -e "ERROR: $msg" >> "$LOG_FILE"; fi
 }
 
 die() {
@@ -207,7 +1153,9 @@ apt_update_or_die() {
     log_error "apt-get update failed."
   fi
   sed 's/^/apt: /' "$err" >&2
-  sed 's/^/apt: /' "$err" >> "$LOG_FILE"
+  if [[ "${LOG_FILE_READY:-0}" -eq 1 && -d "$LOG_DIR" ]]; then
+    sed 's/^/apt: /' "$err" >> "$LOG_FILE"
+  fi
   rm -f "$err"
   return 1
 }
@@ -238,9 +1186,13 @@ backup_caddy_apt_state() {
   source_dir="$(dirname "$CADDY_APT_LIST")"
   CADDY_APT_BACKUP_ORIGINALS=()
   CADDY_APT_BACKUP_FILES=()
+  CADDY_APT_BACKUP_COMPLETE=0
 
-  if [[ -f "$CADDY_KEYRING" ]]; then
+  if [[ -f "$CADDY_KEYRING" || -L "$CADDY_KEYRING" ]]; then
     CADDY_APT_BACKUP_ORIGINALS+=("$CADDY_KEYRING")
+  fi
+  if [[ -L "$CADDY_APT_LIST" ]]; then
+    CADDY_APT_BACKUP_ORIGINALS+=("$CADDY_APT_LIST")
   fi
   while IFS= read -r -d '' source_file; do
     if [[ "$source_file" == "$CADDY_APT_LIST" ]] || grep -q 'dl.cloudsmith.io/public/caddy/stable' "$source_file" 2>/dev/null; then
@@ -257,21 +1209,43 @@ backup_caddy_apt_state() {
     source_file="${CADDY_APT_BACKUP_ORIGINALS[$index]}"
     backup_file="$backup_dir/$index"
     if ! mv "$source_file" "$backup_file"; then
-      restore_caddy_apt_state "$backup_dir"
+      local j backed_up="${#CADDY_APT_BACKUP_FILES[@]}" rollback_ok=1
+      for ((j = 0; j < backed_up; j += 1)); do
+        if [[ -e "${CADDY_APT_BACKUP_FILES[$j]}" || -L "${CADDY_APT_BACKUP_FILES[$j]}" ]]; then
+          if ! mv "${CADDY_APT_BACKUP_FILES[$j]}" "${CADDY_APT_BACKUP_ORIGINALS[$j]}"; then
+            rollback_ok=0
+          fi
+        fi
+      done
+      if [[ "$rollback_ok" -eq 1 ]]; then
+        rm -rf "$backup_dir"
+      fi
+      CADDY_APT_BACKUP_ORIGINALS=()
+      CADDY_APT_BACKUP_FILES=()
+      CADDY_APT_BACKUP_COMPLETE=0
       return 1
     fi
     CADDY_APT_BACKUP_FILES+=("$backup_file")
   done
+  CADDY_APT_BACKUP_COMPLETE=1
 }
 
 restore_caddy_apt_state() {
-  local backup_dir="$1" index count
+  local backup_dir="$1" index count restore_ok=1
+  [[ "${CADDY_APT_BACKUP_COMPLETE:-0}" -eq 1 && -d "$backup_dir" ]] || return 0
   rm -f "$CADDY_APT_LIST" "$CADDY_KEYRING"
-  count="${#CADDY_APT_BACKUP_ORIGINALS[@]}"
+  count="${#CADDY_APT_BACKUP_FILES[@]}"
   for ((index = 0; index < count; index += 1)); do
-    [[ -e "${CADDY_APT_BACKUP_FILES[$index]}" ]] && mv "${CADDY_APT_BACKUP_FILES[$index]}" "${CADDY_APT_BACKUP_ORIGINALS[$index]}"
+    if [[ -e "${CADDY_APT_BACKUP_FILES[$index]}" || -L "${CADDY_APT_BACKUP_FILES[$index]}" ]]; then
+      if ! mv "${CADDY_APT_BACKUP_FILES[$index]}" "${CADDY_APT_BACKUP_ORIGINALS[$index]}"; then
+        restore_ok=0
+      fi
+    fi
   done
-  rm -rf "$backup_dir"
+  if [[ "$restore_ok" -eq 1 ]]; then
+    rm -rf "$backup_dir"
+  fi
+  CADDY_APT_BACKUP_COMPLETE=0
 }
 
 discard_caddy_apt_state_backup() {
@@ -284,7 +1258,6 @@ prepare_caddy_apt_bootstrap() {
   install -d -m 0755 "$source_dir" "$(dirname "$CADDY_KEYRING")"
   CADDY_APT_BOOTSTRAP_DIR="$(mktemp -d "$source_dir/.caddy-apt-bootstrap.XXXXXX")"
   if ! backup_caddy_apt_state "$CADDY_APT_BOOTSTRAP_DIR"; then
-    discard_caddy_apt_state_backup "$CADDY_APT_BOOTSTRAP_DIR"
     CADDY_APT_BOOTSTRAP_DIR=""
     return 1
   fi
@@ -306,6 +1279,7 @@ restore_caddy_apt_bootstrap() {
     CADDY_APT_BACKUP_ORIGINALS+=("${CADDY_APT_BOOTSTRAP_ORIGINALS[$index]}")
     CADDY_APT_BACKUP_FILES+=("${CADDY_APT_BOOTSTRAP_FILES[$index]}")
   done
+  CADDY_APT_BACKUP_COMPLETE=1
   restore_caddy_apt_state "$CADDY_APT_BOOTSTRAP_DIR"
   CADDY_APT_BOOTSTRAP_DIR=""
   CADDY_APT_BOOTSTRAP_ORIGINALS=()
@@ -393,11 +1367,11 @@ install_proxyctl() {
     existing_sha="$(sha256_file "$PROXYCTL_BIN" 2>/dev/null || true)"
     recorded_sha="$(tr -d '[:space:]' < "${PROXYCTL_BIN}.sha256")"
     if [[ -n "$existing_sha" && "$recorded_sha" == "$existing_sha" ]]; then
-      existing_ver="$("$PROXYCTL_BIN" version 2>/dev/null || true)"
+      existing_ver="$("$PROXYCTL_BIN" version 6>&- 7>&- 8>&- 9>&- 2>/dev/null || true)"
     else
       existing_ver=""
     fi
-    if [[ "$existing_ver" == "$PROXYCTL_VERSION" ]] && "$PROXYCTL_BIN" monitor --help >/dev/null 2>&1; then
+    if [[ "$existing_ver" == "$PROXYCTL_VERSION" ]] && "$PROXYCTL_BIN" monitor --help >/dev/null 2>&1 6>&- 7>&- 8>&- 9>&-; then
       PROXYCTL_VALIDATED_BIN="$PROXYCTL_BIN"
       return 0
     fi
@@ -421,7 +1395,7 @@ install_proxyctl() {
   tmp="$(mktemp "/tmp/proxyctl.XXXXXX")"
   chk_tmp="$(mktemp "/tmp/proxyctl.checksums.XXXXXX")"
 
-  if ! curl -fsSL "$url" -o "$tmp" || ! curl -fsSL "$chk_url" -o "$chk_tmp"; then
+  if ! curl -fsSL "$url" -o "$tmp" 6>&- 7>&- 8>&- 9>&- || ! curl -fsSL "$chk_url" -o "$chk_tmp" 6>&- 7>&- 8>&- 9>&-; then
     rm -f "$tmp" "$chk_tmp"
     PROXYCTL_VALIDATED_BIN=""
     log_warn "Failed to download proxyctl or checksums; using shell renderer."
@@ -446,18 +1420,23 @@ install_proxyctl() {
 
   chmod 0755 "$tmp"
   local ver_out
-  ver_out="$("$tmp" version 2>/dev/null || true)"
+  ver_out="$("$tmp" version 6>&- 7>&- 8>&- 9>&- 2>/dev/null || true)"
   if [[ "$ver_out" != "$PROXYCTL_VERSION" ]]; then
     rm -f "$tmp"
     PROXYCTL_VALIDATED_BIN=""
     log_warn "Downloaded proxyctl binary version mismatch ('$ver_out' != '$PROXYCTL_VERSION'); using shell renderer."
     return 1
   fi
-  if ! "$tmp" monitor --help >/dev/null 2>&1; then
+  if ! "$tmp" monitor --help >/dev/null 2>&1 6>&- 7>&- 8>&- 9>&-; then
     rm -f "$tmp"
     PROXYCTL_VALIDATED_BIN=""
     log_warn "Downloaded proxyctl does not support monitor; using shell renderer."
     return 1
+  fi
+
+  if ! compat_check_reality_candidate "$tmp" install; then
+    rm -f "$tmp"
+    die "Candidate proxyctl failed Reality compatibility check; installation aborted without replacing $PROXYCTL_BIN."
   fi
 
   local bin_dir bin_tmp sidecar_tmp
@@ -470,6 +1449,7 @@ install_proxyctl() {
   chmod 0644 "$sidecar_tmp"
   mv -f "$bin_tmp" "$PROXYCTL_BIN"
   mv -f "$sidecar_tmp" "${PROXYCTL_BIN}.sha256"
+  release_reality_lock
   rm -f "$tmp"
   hash -r 2>/dev/null || true
   PROXYCTL_VALIDATED_BIN="$PROXYCTL_BIN"
@@ -815,7 +1795,14 @@ run_proxyctl_merge() {
   local output_dir="$2"
 
   if [[ -n "$PROXYCTL_VALIDATED_BIN" && -x "$PROXYCTL_VALIDATED_BIN" ]]; then
-    "$PROXYCTL_VALIDATED_BIN" merge --nodes "$nodes_file" --output "$output_dir"
+    local handoff_mode
+    handoff_mode="$(probe_proxyctl_fd_handoff "$PROXYCTL_VALIDATED_BIN" merge)" || \
+      die "Cannot probe proxyctl merge fd-handoff capability; refusing to run."
+    if [[ "$handoff_mode" == "supported" ]]; then
+      "$PROXYCTL_VALIDATED_BIN" merge --l1-fd=9 --l2-fd=8 --nodes "$nodes_file" --output "$output_dir"
+    else
+      "$PROXYCTL_VALIDATED_BIN" merge --nodes "$nodes_file" --output "$output_dir" 8>&- 9>&-
+    fi
   else
     if nodes_conf_is_sectioned "$nodes_file"; then
       die "nodes.conf is in sectioned format; the shell fallback renderer only supports legacy Hysteria2 format. Install a validated proxyctl binary and re-run merge."
@@ -899,7 +1886,7 @@ if [[ "$DOMAIN" =~ :// || "$DOMAIN" == */* || "$DOMAIN" == *:* || "$DOMAIN" == *
   exit 1
 fi
 
-installer_preflight
+install_preflight
 
 check_disk "/"
 check_disk "/tmp"
@@ -921,36 +1908,39 @@ check_tcp_port() {
     done
   fi
 }
-check_udp_port() {
-  local port="$1"
-  local allowed_proc="$2"
-  if ss -lnup | grep -qE "[:.]${port}[[:space:]]"; then
-    local pids
-    pids=$(ss -lnup | grep -E "[:.]${port}[[:space:]]" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u)
-    for pid in $pids; do
-      local exe
-      exe=$(readlink -f /proc/"$pid"/exe 2>/dev/null || echo "unknown")
-      if [[ "$exe" != *"$allowed_proc"* ]]; then
-         die "UDP $port is occupied by another process: PID $pid ($exe)"
-      fi
-    done
-  fi
-}
-
 check_tcp_port 80 "caddy"
 check_tcp_port 443 "caddy"
-check_udp_port 443 "sing-box"
+
+# Ensure curl is available on minimal Debian/Ubuntu hosts before downloading
+# proxyctl, without creating any subscription-center config/state/log dirs yet.
+# Always restore quarantined Caddy APT sources immediately afterwards so a
+# subsequent proxyctl compatibility-check failure leaves APT state intact.
+if ! command -v curl >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  if ! bootstrap_caddy_apt_before_dependencies; then
+    die "apt-get update failed after quarantining the Caddy APT configuration"
+  fi
+  if ! apt-get install -y curl ca-certificates > /dev/null; then
+    restore_caddy_apt_bootstrap
+    die "Failed to install curl before proxyctl compatibility check"
+  fi
+  restore_caddy_apt_bootstrap
+fi
+
+# Install and compatibility-check proxyctl BEFORE creating runtime directories
+# or mutating any config/state files, so a failed Reality compatibility check
+# leaves disk untouched and fresh-install role rechecks stay StatusNo.
+if ! install_proxyctl; then
+  log_error "proxyctl with monitor support is required; installation cannot enable monitoring."
+  die "proxyctl installation failed."
+fi
+
+prepare_runtime_dirs
 
 # 4. Old Config Migration
 if [[ ! -f "$MIGRATION_FILE" ]]; then
   log "Checking migrations"
   migrated=false
-  if [[ ! -f "$CONFIG_ENV" && -f "/etc/proxy-state/hy2-secret.env" ]]; then
-    log "Migrating old hy2-secret.env to $CONFIG_ENV"
-    cp -p "/etc/proxy-state/hy2-secret.env" "$CONFIG_ENV"
-    chmod 600 "$CONFIG_ENV"
-    migrated=true
-  fi
   if [[ ! -f "$TOKEN_FILE" && -f "/etc/proxy-sub-token" ]]; then
     log "Migrating old proxy-sub-token to $TOKEN_FILE"
     cp -p "/etc/proxy-sub-token" "$TOKEN_FILE"
@@ -966,21 +1956,8 @@ if [[ ! -f "$MIGRATION_FILE" ]]; then
   mv "$migration_tmp" "$MIGRATION_FILE"
 fi
 
-# 5. Load or Generate Secrets
-log "Setting up secrets"
-if [[ -f "$CONFIG_ENV" ]]; then
-  # shellcheck disable=SC1090
-  source "$CONFIG_ENV"
-  if [[ -z "${PASSWORD:-}" || -z "${OBFS_PASSWORD:-}" ]]; then
-    die "Invalid config.env: missing PASSWORD or OBFS_PASSWORD. Please repair or remove it."
-  fi
-else
-  PASSWORD="$(openssl rand -hex 24)"
-  OBFS_PASSWORD="$(openssl rand -hex 24)"
-  printf 'PASSWORD=%q\nOBFS_PASSWORD=%q\n' "$PASSWORD" "$OBFS_PASSWORD" > "$CONFIG_ENV"
-  chmod 600 "$CONFIG_ENV"
-fi
-
+# 5. Load or Generate Subscription Token
+log "Setting up subscription token"
 if [[ -f "$TOKEN_FILE" ]]; then
   TOKEN="$(tr -d '[:space:]' < "$TOKEN_FILE")"
   if [[ ! "$TOKEN" =~ ^[A-Fa-f0-9]{32}$ ]]; then
@@ -995,7 +1972,7 @@ fi
 OUT="$SUB_ROOT/$TOKEN"
 mkdir -p "$OUT"
 
-# 6. Install Dependencies
+# 6. Install Dependencies & Caddy
 log "Installing dependencies"
 export DEBIAN_FRONTEND=noninteractive
 if ! bootstrap_caddy_apt_before_dependencies; then
@@ -1004,20 +1981,6 @@ fi
 if ! apt-get install -y curl wget tar openssl ca-certificates gnupg debian-keyring debian-archive-keyring apt-transport-https qrencode > /dev/null; then
   restore_caddy_apt_bootstrap
   die "Failed to install dependencies after quarantining the Caddy APT configuration"
-fi
-
-log "Installing sing-box"
-SB_VERSION="$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases/latest | sed -n 's/.*"tag_name": "v\([^"]*\)".*/\1/p' | head -1)"
-[[ -n "$SB_VERSION" ]] || die "Failed to get sing-box version"
-TMP="$(mktemp -d "/tmp/sb.tmp.XXXXXX")"; trap 'rm -rf "$TMP"' EXIT
-wget -qO "$TMP/sb.tgz" "https://github.com/SagerNet/sing-box/releases/download/v${SB_VERSION}/sing-box-${SB_VERSION}-linux-$(arch).tar.gz"
-tar -xzf "$TMP/sb.tgz" -C "$TMP"
-SB_NEW="/usr/local/bin/sing-box.new"
-install -m 0755 "$TMP/sing-box-${SB_VERSION}-linux-$(arch)/sing-box" "$SB_NEW"
-
-if ! "$SB_NEW" version >/dev/null 2>&1; then
-  rm -f "$SB_NEW"
-  die "sing-box binary is invalid or corrupted."
 fi
 
 log "Installing Caddy"
@@ -1035,165 +1998,19 @@ if ! command -v caddy >/dev/null 2>&1; then
   apt-get install -y caddy > /dev/null
 fi
 
-# 7. Generate Hysteria2 Certificates
-log "Checking Hysteria2 certificates"
-if [[ ! -f "$CERTS_DIR/server.crt" && ! -f "$CERTS_DIR/server.key" ]]; then
-  log "Generating new self-signed certificate"
-  openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj "/CN=$SNI" -keyout "$CERTS_DIR/server.key" -out "$CERTS_DIR/server.crt" >/dev/null 2>&1
-elif [[ ! -f "$CERTS_DIR/server.crt" || ! -f "$CERTS_DIR/server.key" ]]; then
-  die "Certificate is incomplete. Both server.crt and server.key must be present or absent. Please repair."
-else
-  # Verify if cert and key match
-  CERT_PUB="$(openssl x509 -in "$CERTS_DIR/server.crt" -pubkey -noout 2>/dev/null | openssl pkey -pubin -outform der 2>/dev/null | sha256sum)"
-  KEY_PUB="$(openssl pkey -in "$CERTS_DIR/server.key" -pubout -outform der 2>/dev/null | sha256sum)"
-  if [[ -z "$CERT_PUB" || "$CERT_PUB" != "$KEY_PUB" ]]; then
-    die "Certificate server.crt and server.key do not match or are corrupted. Please repair."
-  fi
-  if ! openssl x509 -checkend 86400 -noout -in "$CERTS_DIR/server.crt" >/dev/null 2>&1; then
-    log_warn "Certificate is about to expire or has expired. Consider renewing."
-  fi
-fi
-
-# 8. Render and check sing-box config
-log "Configuring sing-box"
-CONF_DIR="/etc/sing-box"
-mkdir -p "$CONF_DIR"
-
-SB_TMP="$(mktemp "$CONF_DIR/.config.json.tmp.XXXXXX")"
-cat > "$SB_TMP" <<EOF
-{
-  "log": {"level":"info","timestamp":true},
-  "inbounds": [{
-    "type":"hysteria2","tag":"hy2-in","listen":"::","listen_port":$HY2_PORT,
-    "users":[{"password":"$PASSWORD"}],
-    "obfs":{"type":"salamander","password":"$OBFS_PASSWORD"},
-    "tls":{"enabled":true,"server_name":"$SNI","certificate_path":"$CERTS_DIR/server.crt","key_path":"$CERTS_DIR/server.key"}
-  }],
-  "outbounds": [{"type":"direct","tag":"direct"}]
-}
-EOF
-
-if ! "$SB_NEW" check -c "$SB_TMP"; then
-  rm -f "$SB_TMP" "$SB_NEW"
-  die "sing-box config check failed with new binary."
-fi
-
-TS="$(date +%Y%m%d%H%M%S)"
-if [[ -f "/usr/local/bin/sing-box" ]]; then
-  mv "/usr/local/bin/sing-box" "/usr/local/bin/sing-box.previous.$TS"
-fi
-mv "$SB_NEW" "/usr/local/bin/sing-box"
-
-if [[ -f "$CONF_DIR/config.json" ]]; then
-  cp -p "$CONF_DIR/config.json" "$CONF_DIR/config.json.previous.$TS"
-fi
-mv "$SB_TMP" "$CONF_DIR/config.json"
-
-cat > /etc/systemd/system/sing-box.service <<EOF
-[Unit]
-Description=sing-box Hysteria2
-After=network-online.target
-Wants=network-online.target
-[Service]
-ExecStart=/usr/local/bin/sing-box run -c $CONF_DIR/config.json
-Restart=on-failure
-RestartSec=5
-LimitNOFILE=infinity
-[Install]
-WantedBy=multi-user.target
-EOF
-systemctl daemon-reload
-systemctl enable --now sing-box
-systemctl restart sing-box
-
-# Check sing-box health
-sleep 1
-if ! systemctl is-active --quiet sing-box || ! ss -lnup | grep -qE "[:.]${HY2_PORT}[[:space:]]"; then
-  log_error "sing-box failed to start or bind UDP port $HY2_PORT. Restoring previous binary and config."
-  if [[ -f "/usr/local/bin/sing-box.previous.$TS" ]]; then
-    mv "/usr/local/bin/sing-box.previous.$TS" "/usr/local/bin/sing-box"
-  else
-    rm -f "/usr/local/bin/sing-box"
-  fi
-  if [[ -f "$CONF_DIR/config.json.previous.$TS" ]]; then
-    mv "$CONF_DIR/config.json.previous.$TS" "$CONF_DIR/config.json"
-  else
-    rm -f "$CONF_DIR/config.json"
-  fi
-  systemctl daemon-reload
-  if [[ -f "/usr/local/bin/sing-box" ]]; then
-    systemctl restart sing-box || true
-    sleep 1
-    if ! systemctl is-active --quiet sing-box; then
-      systemctl disable --now sing-box || true
-      die "sing-box health check failed even after full rollback."
-    fi
-  else
-    systemctl disable --now sing-box || true
-  fi
-  die "sing-box health check failed. Full rollback performed."
-fi
-
 # 9. Configure Nodes
-PUBLIC_IP="$(curl -fsS4 --max-time 10 https://api.ipify.org || true)"
-[[ -n "$PUBLIC_IP" ]] || die "Failed to retrieve public IPv4"
-
 log "Configuring nodes"
 if [[ ! -f "$NODES_CONF" ]]; then
-  cat > "$NODES_CONF" <<EOF
-# schema-version: 1
-# managed-by: installer
-$NODE_NAME|$PUBLIC_IP|$HY2_PORT|$PASSWORD|$OBFS_PASSWORD|$SNI
-EOF
-elif nodes_conf_is_sectioned "$NODES_CONF"; then
-  log_warn "nodes.conf is in sectioned format; skipping automatic IP/port sync. Run 'proxyctl node add|edit $NODE_NAME --server $PUBLIC_IP --port $HY2_PORT --sni $SNI [--password ... --obfs-password ...]' manually (use 'add' if the node was removed after migration; include --password/--obfs-password if this install regenerated config.env)."
+  printf '# schema-version: 2\n' > "$NODES_CONF"
+  chmod 0600 "$NODES_CONF"
+fi
+
+if nodes_conf_has_enabled_nodes "$NODES_CONF"; then
+  run_proxyctl_merge "$NODES_CONF" "$OUT"
 else
-  # Update existing managed node or append
-  if grep -q "# managed-by: installer" "$NODES_CONF"; then
-    log "nodes.conf exists. Checking if IP needs update..."
-    nodes_tmp="$(mktemp "$BASE_DIR/.nodes.conf.tmp.XXXXXX")"
-
-    awk -F'|' -v OFS='|' \
-      -v target="$NODE_NAME" \
-      -v server="$PUBLIC_IP" \
-      -v port="$HY2_PORT" \
-      -v password="$PASSWORD" \
-      -v obfs="$OBFS_PASSWORD" \
-      -v sni="$SNI" '
-      BEGIN { updated = 0 }
-
-      /^[[:space:]]*#/ || /^[[:space:]]*$/ {
-        print
-        next
-      }
-
-      $1 == target && updated == 0 {
-        print target, server, port, password, obfs, sni
-        updated = 1
-        next
-      }
-
-      {
-        print
-      }
-
-      END {
-        if (updated == 0) {
-          print target, server, port, password, obfs, sni
-        }
-      }
-    ' "$NODES_CONF" > "$nodes_tmp"
-
-    chmod 0600 "$nodes_tmp"
-    mv "$nodes_tmp" "$NODES_CONF"
-  fi
+  log "No enabled nodes in $NODES_CONF yet; skipping initial subscription merge."
+  log "Add and publish your first node with: sudo proxyctl node add --publish ..."
 fi
-
-if ! install_proxyctl; then
-  log_error "proxyctl with monitor support is required; installation cannot enable monitoring."
-  die "proxyctl installation failed."
-fi
-run_proxyctl_merge "$NODES_CONF" "$OUT"
 
 # Caddy runs as the caddy user and must be able to traverse the subscription path.
 chown root:root /var/www
@@ -1204,6 +2021,7 @@ find "$SUB_ROOT" -type f -exec chmod 644 {} +
 
 # 10. Configure Caddy
 log "Configuring Caddy"
+TS="$(date +%Y%m%d%H%M%S)"
 CADDY_TMP="$(mktemp "/etc/caddy/.Caddyfile.tmp.XXXXXX")"
 cat > "$CADDY_TMP" <<EOF
 {
@@ -1214,6 +2032,9 @@ cat > "$CADDY_TMP" <<EOF
   }
 }
 $DOMAIN {
+  handle /.well-known/proxyctl-health {
+    respond "ok" 200
+  }
   root * $SUB_ROOT
   file_server
 }
@@ -1259,42 +2080,15 @@ else
   fi
 fi
 
-# Check external & local access
-status="000"
-curl_err=""
-for i in $(seq 1 24); do
-  curl_out="$(
-    curl -sk \
-      -o /dev/null \
-      -w '%{http_code}' \
-      --resolve "$DOMAIN:443:127.0.0.1" \
-      --connect-timeout 5 \
-      "https://$DOMAIN/$TOKEN/clash.yaml" 2>&1 || true
-  )"
-  
-  if [[ "$curl_out" =~ ^[0-9]{3}$ ]]; then
-    status="$curl_out"
-    curl_err=""
-  else
-    status="000"
-    curl_err="$curl_out"
+# Check external & local access via built-in /.well-known/proxyctl-health
+CADDY_PROBE_ROLLED_BACK=0
+rollback_caddy_after_probe() {
+  trap '' INT TERM
+  if [[ "$CADDY_PROBE_ROLLED_BACK" -eq 1 ]]; then
+    return 0
   fi
-
-  [[ "$status" == "200" ]] && break
-  
-  if [[ "$status" == "403" ]]; then
-    log_error "Caddy returned HTTP 403. Check /etc/caddy/Caddyfile and the requested token path."
-    break
-  fi
-  sleep 5
-done
-
-if [[ "$status" != "200" ]]; then
-  if [[ -n "$curl_err" ]]; then
-    log_error "Local Caddy health check failed. Last curl error: $curl_err"
-  else
-    log_error "Local Caddy health check failed with HTTP $status."
-  fi
+  CADDY_PROBE_ROLLED_BACK=1
+  rm -f "$health_body_tmp"
   log_error "Restoring previous Caddyfile."
   if [[ -f "/etc/caddy/Caddyfile.previous.$TS" ]]; then
     mv "/etc/caddy/Caddyfile.previous.$TS" "/etc/caddy/Caddyfile"
@@ -1304,10 +2098,59 @@ if [[ "$status" != "200" ]]; then
     rm -f /etc/caddy/Caddyfile
     systemctl stop caddy || true
   fi
+}
+
+status="000"
+health_body=""
+curl_err=""
+health_body_tmp="$(mktemp "/tmp/.proxyctl-caddy-health.XXXXXX")"
+trap 'rm -f "$health_body_tmp"' EXIT
+trap 'rollback_caddy_after_probe; exit 130' INT
+trap 'rollback_caddy_after_probe; exit 143' TERM
+for i in $(seq 1 24); do
+  : > "$health_body_tmp"
+  curl_out="$(
+    curl -sk \
+      -o "$health_body_tmp" \
+      -w '%{http_code}' \
+      --resolve "$DOMAIN:443:127.0.0.1" \
+      --connect-timeout 5 \
+      --max-time 10 \
+      "https://$DOMAIN/.well-known/proxyctl-health" 2>&1 || true
+  )"
+
+  if [[ "$curl_out" =~ ^[0-9]{3}$ ]]; then
+    status="$curl_out"
+    curl_err=""
+    health_body="$(tr -d '[:space:]' < "$health_body_tmp" 2>/dev/null || true)"
+  else
+    status="000"
+    curl_err="$curl_out"
+    health_body=""
+  fi
+
+  [[ "$status" == "200" && "$health_body" == "ok" ]] && break
+
+  if [[ "$status" == "403" ]]; then
+    log_error "Caddy returned HTTP 403. Check /etc/caddy/Caddyfile."
+    break
+  fi
+  sleep 5
+done
+rm -f "$health_body_tmp"
+trap - EXIT INT TERM
+
+if [[ "$status" != "200" || "$health_body" != "ok" ]]; then
+  if [[ -n "$curl_err" ]]; then
+    log_error "Local Caddy health check failed. Last curl error: $curl_err"
+  else
+    log_error "Local Caddy health check failed with HTTP $status (body='${health_body}')."
+  fi
+  rollback_caddy_after_probe
   die "Caddy health check failed."
 fi
 
-if ! curl -sf --connect-timeout 10 "https://$DOMAIN/$TOKEN/clash.yaml" >/dev/null; then
+if ! curl -sf --connect-timeout 10 --max-time 15 "https://$DOMAIN/.well-known/proxyctl-health" >/dev/null; then
   log_warn "External curl check to Caddy failed. This may be due to DNS propagation."
 fi
 
@@ -1434,11 +2277,11 @@ sysctl --system >/dev/null 2>&1 || true
 # 13. Write install state
 INSTALL_JSON="$BASE_DIR/install.json"
 INSTALL_JSON_TMP="$(mktemp "$BASE_DIR/.install.json.tmp.XXXXXX")"
-trap 'rm -rf "$TMP" "$INSTALL_JSON_TMP"' EXIT
+trap 'rm -f "$INSTALL_JSON_TMP"' EXIT
 cat > "$INSTALL_JSON_TMP" <<EOF2
 {
+  "mode": "center",
   "domain": "$DOMAIN",
-  "singbox_config": "/etc/sing-box/config.json",
   "caddy_config": "/etc/caddy/Caddyfile",
   "subscription_root": "$SUB_ROOT",
   "token_file": "$TOKEN_FILE"
@@ -1454,11 +2297,10 @@ echo
 echo "Deployment successful"
 echo "FlClash:      https://$DOMAIN/$TOKEN/clash.yaml"
 echo "Shadowrocket: https://$DOMAIN/$TOKEN/sr.txt"
-echo "Note: AWS Security Groups require TCP 80/443 and UDP 443 to be open."
+echo "Note: Firewall / Security Groups require TCP 80 and TCP 443 to be open."
 echo "Token (masked for log): $MASKED_TOKEN"
 
 trap - EXIT
-rm -rf "$TMP"
 }
 
 # --- v0.7 upgrade and rollback ---------------------------------------------
@@ -1476,15 +2318,44 @@ latest_proxyctl_tag() {
 }
 
 run_proxyctl_health() {
-  timeout "$HEALTH_TIMEOUT" "$1" health --json >/dev/null 2>&1
+  local out="" rc=0
+  out="$(timeout "$HEALTH_TIMEOUT" "$1" health --json 6>&- 7>&- 8>&- 9>&- 2>/dev/null)" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    return 0
+  fi
+  if [[ "$rc" -eq 2 ]]; then
+    health_json_only_uninitialized_warn "$out"
+    return $?
+  fi
+  return 1
 }
 
-# proxyctl_supports_config_snapshot reports whether the installed binary can
-# create and restore configuration snapshots. v0.6 and older cannot, and must
-# never be asked to run a subcommand they do not have.
+# proxyctl_supports_config_snapshot distinguishes three outcomes (bounded by
+# timeout -s KILL so a hung binary can never block):
+#   0: confirmed backup + restore support (restore passes 3-state probe)
+#   2: confirmed legacy binary without backup/restore (v0.6 and older, both
+#      subcommands exit 2 without restore usage anchor)
+#   1: probe failure (timeout, execution error, or unexpected exit code even
+#      when complete help text was printed); callers must abort rather than
+#      degrading to a snapshot-free upgrade.
 proxyctl_supports_config_snapshot() {
-  local bin="$1"
-  "$bin" backup --help >/dev/null 2>&1 && "$bin" restore --help >/dev/null 2>&1
+  local bin="$1" b_out="" b_rc=0 r_out="" r_rc=0
+  command -v timeout >/dev/null 2>&1 || return 1
+  [[ "${PROBE_TIMEOUT:-}" =~ ^[1-9][0-9]*$ ]] || return 1
+  b_out="$(timeout -s KILL "$PROBE_TIMEOUT" "$bin" backup --help </dev/null 2>&1 8>&- 9>&-)" || b_rc=$?
+  if [[ "$b_rc" -eq 0 ]]; then
+    if probe_proxyctl_fd_handoff "$bin" restore >/dev/null; then
+      return 0
+    fi
+    return 1
+  fi
+  if [[ "$b_rc" -eq 2 && "$b_out" == *"usage: proxyctl <command>"* && "$b_out" != *"usage: proxyctl backup"* ]]; then
+    r_out="$(timeout -s KILL "$PROBE_TIMEOUT" "$bin" restore --help </dev/null 2>&1 8>&- 9>&-)" || r_rc=$?
+    if [[ "$r_rc" -eq 2 && "$r_out" == *"usage: proxyctl <command>"* && "$r_out" != *"usage: proxyctl restore"* ]]; then
+      return 2
+    fi
+  fi
+  return 1
 }
 
 # sync_path flushes one path to disk. GNU coreutils (the supported targets)
@@ -1571,33 +2442,100 @@ latest_update_session() {
 }
 
 # verify_staged_binary_pair refuses to roll back to a copy that changed while
-# it was parked: a corrupted pair is worse than the binary now installed.
+# it was parked: both staged files must be regular (non-symlink) files, match
+# session.meta, and the sidecar's recorded digest must match the binary digest.
 verify_staged_binary_pair() {
-  local dir="$1" meta="$1/session.meta" want_bin want_side got
+  local dir="$1" meta="$1/session.meta" want_bin want_side got recorded
+  [[ -f "$meta" && ! -L "$meta" ]] || return 1
   want_bin="$(session_meta_get "$meta" previous_binary_sha256 || true)"
   want_side="$(session_meta_get "$meta" previous_sidecar_sha256 || true)"
   [[ -n "$want_bin" && -n "$want_side" ]] || return 1
-  [[ -f "$dir/proxyctl.previous" && -f "$dir/proxyctl.previous.sha256" ]] || return 1
+  [[ -f "$dir/proxyctl.previous" && ! -L "$dir/proxyctl.previous" ]] || return 1
+  [[ -f "$dir/proxyctl.previous.sha256" && ! -L "$dir/proxyctl.previous.sha256" ]] || return 1
   got="$(sha256_file "$dir/proxyctl.previous" 2>/dev/null || true)"
   [[ "$got" == "$want_bin" ]] || return 1
   got="$(sha256_file "$dir/proxyctl.previous.sha256" 2>/dev/null || true)"
   [[ "$got" == "$want_side" ]] || return 1
+  recorded="$(tr -d '[:space:]' < "$dir/proxyctl.previous.sha256" 2>/dev/null | tr 'A-F' 'a-f' || true)"
+  [[ "$recorded" == "$want_bin" ]] || return 1
   return 0
 }
 
 restore_binary_pair() {
-  local dir="$1"
+  local dir="$1" want_bin want_side got_bin got_side prev_int prev_term rc=0
   verify_staged_binary_pair "$dir" || return 1
-  replace_file_atomic "$dir/proxyctl.previous" "$PROXYCTL_BIN" 0755 || return 1
-  replace_file_atomic "$dir/proxyctl.previous.sha256" "${PROXYCTL_BIN}.sha256" 0644 || return 1
-  hash -r 2>/dev/null || true
-  return 0
+  want_bin="$(session_meta_get "$dir/session.meta" previous_binary_sha256 || true)"
+  want_side="$(session_meta_get "$dir/session.meta" previous_sidecar_sha256 || true)"
+
+  # Shield the binary + sidecar replacement pair from INT/TERM so a signal
+  # between the two atomic renames can never leave a mismatched pair on disk.
+  prev_int="$(trap -p INT)"
+  prev_term="$(trap -p TERM)"
+  trap '' INT TERM
+  if ! ( trap '' INT TERM; replace_file_atomic "$dir/proxyctl.previous" "$PROXYCTL_BIN" 0755 ); then
+    rc=1
+  elif ! ( trap '' INT TERM; replace_file_atomic "$dir/proxyctl.previous.sha256" "${PROXYCTL_BIN}.sha256" 0644 ); then
+    rc=1
+  else
+    hash -r 2>/dev/null || true
+    got_bin="$(sha256_file "$PROXYCTL_BIN" 2>/dev/null || true)"
+    got_side="$(sha256_file "${PROXYCTL_BIN}.sha256" 2>/dev/null || true)"
+    [[ "$got_bin" == "$want_bin" && "$got_side" == "$want_side" ]] || rc=1
+  fi
+  if [[ -n "$prev_int" ]]; then eval "$prev_int"; else trap - INT; fi
+  if [[ -n "$prev_term" ]]; then eval "$prev_term"; else trap - TERM; fi
+  return "$rc"
 }
 
 restore_config_snapshot() {
-  local snapshot="$1"
-  proxyctl_supports_config_snapshot "$PROXYCTL_BIN" || return 1
-  "$PROXYCTL_BIN" restore "$snapshot"
+  local snapshot="$1" handoff_mode="" timeout_cmd rc=0 prev_int prev_term
+  if ! handoff_mode="$(probe_proxyctl_fd_handoff "$PROXYCTL_BIN" restore)"; then
+    log_error "Cannot probe proxyctl restore fd-handoff capability; refusing to restore."
+    return 1
+  fi
+  [[ "${RESTORE_TIMEOUT:-}" =~ ^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$ ]] || { log_error "Invalid RESTORE_TIMEOUT (${RESTORE_TIMEOUT:-})."; return 1; }
+  command -v setsid >/dev/null 2>&1 || { log_error "setsid is required to run proxyctl restore."; return 1; }
+  if ! timeout_cmd="$(command -v gnutimeout || command -v timeout)" ||
+    [[ "$("$timeout_cmd" --version 2>/dev/null)" != *"GNU coreutils"* ]]; then
+    log_error "GNU timeout is required to run proxyctl restore."
+    return 1
+  fi
+
+  local had_monitor=0
+  [[ "$-" == *m* ]] && had_monitor=1
+  prev_int="$(trap -p INT)"
+  prev_term="$(trap -p TERM)"
+  ACTIVE_PGID_FILE="$(mktemp "/tmp/.proxyctl-restore-pgid.XXXXXX")"
+  SIGNAL_SEEN=0
+  trap 'SIGNAL_SEEN=1' INT TERM
+  set +m
+  if [[ "$handoff_mode" == "supported" ]]; then
+    # shellcheck disable=SC2016
+    setsid --wait sh -c 'printf "%s\n" "$$" > "$1"; shift; exec "$@"' _ "$ACTIVE_PGID_FILE" \
+      "$timeout_cmd" -s KILL "$RESTORE_TIMEOUT" "$PROXYCTL_BIN" restore --l1-fd=9 "$snapshot" 6>&- 7>&- 8>&- </dev/null &
+  else
+    # shellcheck disable=SC2016
+    setsid --wait sh -c 'printf "%s\n" "$$" > "$1"; shift; exec "$@"' _ "$ACTIVE_PGID_FILE" \
+      "$timeout_cmd" -s KILL "$RESTORE_TIMEOUT" "$PROXYCTL_BIN" restore "$snapshot" 6>&- 7>&- 8>&- 9>&- </dev/null &
+  fi
+  ACTIVE_BG_PGID=$!
+  [[ "$had_monitor" -eq 1 ]] && set -m
+  trap 'reap_active_bg; SIGNAL_SEEN=1' INT TERM
+  if [[ "$SIGNAL_SEEN" -ne 0 ]]; then
+    reap_active_bg
+    rc=130
+  else
+    wait "$ACTIVE_BG_PGID" || rc=$?
+    ACTIVE_BG_PGID=""
+    rm -f -- "$ACTIVE_PGID_FILE"
+    ACTIVE_PGID_FILE=""
+    if [[ "$SIGNAL_SEEN" -ne 0 ]]; then
+      rc=130
+    fi
+  fi
+  if [[ -n "$prev_int" ]]; then eval "$prev_int"; else trap - INT; fi
+  if [[ -n "$prev_term" ]]; then eval "$prev_term"; else trap - TERM; fi
+  return "$rc"
 }
 
 # prune_successful_sessions keeps the newest successful session so a later
@@ -1619,6 +2557,8 @@ UPDATE_TMP_FILES=()
 UPDATE_SESSION_DIR=""
 
 update_signal_cleanup() {
+  reap_active_bg
+  release_reality_lock
   local f
   for f in "${UPDATE_TMP_FILES[@]:-}"; do
     [[ -n "$f" ]] && rm -f "$f"
@@ -1640,16 +2580,19 @@ cmd_update() {
   fi
 
   installer_preflight
+  require_pure_center_migrated || exit 1
 
   local target_tag current_version session_dir snapshot=""
   local arch_name asset url chk_url bin_tmp chk_tmp expected_sha256 expected_count
-  local prev_bin_sha prev_side_sha sidecar_tmp
+  local prev_bin_sha prev_side_sha sidecar_tmp after_snap cand_ver
 
-  [[ -x "$PROXYCTL_BIN" ]] || die "No proxyctl at $PROXYCTL_BIN. Run the installer first."
-  [[ -f "${PROXYCTL_BIN}.sha256" ]] || die "Missing ${PROXYCTL_BIN}.sha256; refusing to upgrade without a verifiable rollback copy."
+  [[ -f "$PROXYCTL_BIN" && ! -L "$PROXYCTL_BIN" && -x "$PROXYCTL_BIN" ]] || die "No executable regular proxyctl at $PROXYCTL_BIN. Run the installer first."
+  [[ -f "${PROXYCTL_BIN}.sha256" && ! -L "${PROXYCTL_BIN}.sha256" ]] || die "Missing regular ${PROXYCTL_BIN}.sha256; refusing to upgrade without a verifiable rollback copy."
 
   target_tag="$(latest_proxyctl_tag || true)"
   [[ -n "$target_tag" ]] || die "Cannot determine the latest proxyctl release."
+  version_ge_semver "$target_tag" "$PURE_CENTER_MIN_VERSION" \
+    || die "Refusing to update pure subscription center to '$target_tag' (minimum required: $PURE_CENTER_MIN_VERSION)."
 
   case "$(uname -m)" in
     x86_64|amd64) arch_name="amd64" ;;
@@ -1657,7 +2600,7 @@ cmd_update() {
     *) die "Unsupported architecture for a proxyctl upgrade." ;;
   esac
 
-  current_version="$("$PROXYCTL_BIN" version 2>/dev/null || true)"
+  current_version="$("$PROXYCTL_BIN" version 6>&- 7>&- 8>&- 9>&- 2>/dev/null || true)"
   log "Upgrading proxyctl ${current_version:-unknown} to $target_tag"
 
   session_dir="$(create_update_session)" || die "Cannot create an update session directory."
@@ -1666,16 +2609,24 @@ cmd_update() {
   # is still incomplete, and update_signal_cleanup removes exactly those.
   trap update_signal_cleanup INT TERM
 
-  if proxyctl_supports_config_snapshot "$PROXYCTL_BIN"; then
+  local snap_rc=0
+  proxyctl_supports_config_snapshot "$PROXYCTL_BIN" || snap_rc=$?
+  if [[ "$snap_rc" -eq 0 ]]; then
     snapshot="$session_dir/config-snapshot.tar.gz"
-    if ! "$PROXYCTL_BIN" backup --out "$snapshot" >/dev/null; then
+    if ! "$PROXYCTL_BIN" backup --out "$snapshot" >/dev/null 6>&- 7>&- 8>&- 9>&-; then
       rm -f "$snapshot"
       die "Could not create the pre-upgrade configuration snapshot; the installed binary was not touched."
     fi
     chmod 0600 "$snapshot"
     sync_path "$snapshot"
-  else
+    if ! timeout -s KILL "$PROBE_TIMEOUT" "$PROXYCTL_BIN" restore --dry-run "$snapshot" >/dev/null 2>&1 6>&- 7>&- 8>&- 9>&-; then
+      rm -f "$snapshot"
+      die "Pre-upgrade configuration snapshot failed restore --dry-run validation; aborting update without modifying live binary or config."
+    fi
+  elif [[ "$snap_rc" -eq 2 ]]; then
     log_warn "The installed proxyctl has no backup/restore subcommands. This is a binary-only upgrade: no configuration snapshot is created and a failed upgrade can only roll the binary back."
+  else
+    die "Cannot probe backup/restore capability of $PROXYCTL_BIN; refusing to upgrade."
   fi
 
   cp "$PROXYCTL_BIN" "$session_dir/proxyctl.previous"
@@ -1726,12 +2677,40 @@ cmd_update() {
     die "Checksum mismatch for the downloaded proxyctl; the installed proxyctl is unchanged."
   fi
   rm -f "$chk_tmp"
+  chmod 0755 "$bin_tmp"
+
+  cand_ver="$(timeout -s KILL "$PROBE_TIMEOUT" "$bin_tmp" version </dev/null 2>/dev/null 6>&- 7>&- 8>&- 9>&- | tr -d '[:space:]' || true)"
+  if ! version_ge_semver "$cand_ver" "$PURE_CENTER_MIN_VERSION"; then
+    rm -f "$bin_tmp"
+    set_session_status "$session_dir" failed || true
+    die "Candidate proxyctl version '${cand_ver:-unknown}' is below pure-center minimum $PURE_CENTER_MIN_VERSION; the installed proxyctl is unchanged."
+  fi
+
+  if [[ -n "$snapshot" ]]; then
+    if ! timeout -s KILL "$PROBE_TIMEOUT" "$bin_tmp" restore --dry-run "$snapshot" >/dev/null 2>&1 6>&- 7>&- 8>&- 9>&-; then
+      rm -f "$bin_tmp"
+      set_session_status "$session_dir" failed || true
+      die "Pre-upgrade configuration snapshot failed candidate pure-center restore --dry-run validation; aborting update without modifying live binary or config."
+    fi
+  fi
+
+  local compat_rc=0
+  compat_check_reality_candidate "$bin_tmp" center || compat_rc=$?
+  if [[ "$compat_rc" -ne 0 ]]; then
+    rm -f "$bin_tmp"
+    set_session_status "$session_dir" failed || true
+    if [[ "$compat_rc" -eq 130 ]]; then
+      update_signal_cleanup
+    fi
+    die "Candidate proxyctl failed Reality compatibility check; the installed proxyctl is unchanged."
+  fi
 
   sidecar_tmp="$(mktemp "/tmp/proxyctl-update.sidecar.XXXXXX")"
   UPDATE_TMP_FILES+=("$sidecar_tmp")
   printf '%s\n' "$expected_sha256" > "$sidecar_tmp"
 
   if ! replace_file_atomic "$bin_tmp" "$PROXYCTL_BIN" 0755; then
+    release_reality_lock
     rm -f "$bin_tmp" "$sidecar_tmp"
     set_session_status "$session_dir" failed || true
     die "Could not install the new proxyctl; the previous binary is still in place."
@@ -1739,10 +2718,15 @@ cmd_update() {
   if ! replace_file_atomic "$sidecar_tmp" "${PROXYCTL_BIN}.sha256" 0644; then
     rm -f "$bin_tmp" "$sidecar_tmp"
     log_error "Could not install the new checksum file; rolling the binary back."
-    restore_binary_pair "$session_dir" || die "The binary rollback failed as well. $PROXYCTL_BIN and its checksum file need manual attention; the session is kept at $session_dir."
+    restore_binary_pair "$session_dir" || {
+      release_reality_lock
+      die "The binary rollback failed as well. $PROXYCTL_BIN and its checksum file need manual attention; the session is kept at $session_dir."
+    }
+    release_reality_lock
     set_session_status "$session_dir" failed || true
     die "Upgrade aborted; the previous proxyctl and checksum file were restored."
   fi
+  release_reality_lock
   rm -f "$bin_tmp" "$sidecar_tmp"
   UPDATE_TMP_FILES=()
   hash -r 2>/dev/null || true
@@ -1759,18 +2743,44 @@ cmd_update() {
     return 0
   fi
 
+  # Health check failed: auto-rollback with L3 released (only L1 held).
   log_error "The health check failed after the upgrade; rolling back."
   if [[ -n "$snapshot" ]]; then
     if ! restore_config_snapshot "$snapshot"; then
       set_session_status "$session_dir" rollback_failed || true
-      die "Restoring the configuration snapshot failed. The system is in an uncertain state; the session is kept at $session_dir."
+      trap - INT TERM
+      log_error "Restoring the configuration snapshot failed; aborting without reverting proxyctl. Manual attention required; session kept at $session_dir."
+      exit 5
     fi
     log "Configuration restored from the upgrade snapshot."
   fi
-  if ! restore_binary_pair "$session_dir"; then
+  if ! verify_staged_binary_pair "$session_dir"; then
     set_session_status "$session_dir" rollback_failed || true
-    die "Restoring the previous proxyctl failed. $PROXYCTL_BIN needs manual attention; the session is kept at $session_dir."
+    trap - INT TERM
+    log_error "Staged previous proxyctl pair verification failed; $PROXYCTL_BIN needs manual attention; session kept at $session_dir."
+    exit 5
   fi
+  if ! acquire_reality_lock "before auto-rollback binary restore"; then
+    set_session_status "$session_dir" rollback_failed || true
+    trap - INT TERM
+    log_error "Could not acquire Reality instance lock for binary rollback; $PROXYCTL_BIN needs manual attention; session kept at $session_dir."
+    exit 5
+  fi
+  if ! require_no_pending_reality_txn || ! after_snap="$(snapshot_reality_assets)" || [[ "$after_snap" != "$REALITY_BASELINE_SNAPSHOT" ]]; then
+    release_reality_lock
+    set_session_status "$session_dir" rollback_failed || true
+    trap - INT TERM
+    log_error "Reality instance state changed during auto-rollback; refusing to revert $PROXYCTL_BIN. Manual attention required; session kept at $session_dir."
+    exit 5
+  fi
+  if ! restore_binary_pair "$session_dir"; then
+    release_reality_lock
+    set_session_status "$session_dir" rollback_failed || true
+    trap - INT TERM
+    log_error "Restoring the previous proxyctl failed. $PROXYCTL_BIN needs manual attention; the session is kept at $session_dir."
+    exit 5
+  fi
+  release_reality_lock
   set_session_status "$session_dir" rolled_back || true
   trap - INT TERM
   log_error "The upgrade was rolled back: the previous proxyctl, its checksum file and the configuration are back in place."
@@ -1795,6 +2805,7 @@ cmd_rollback() {
     esac
   done
 
+  # Step 1: hold L1, enforce publish txn protection and StatusYes center role.
   installer_preflight
 
   if [[ -n "$target" ]]; then
@@ -1817,25 +2828,110 @@ cmd_rollback() {
     [[ -n "$session" ]] || die "There is no update session to roll back. Pass --to <archive> to restore a configuration backup instead."
   fi
 
+  # --to <archive>: config-only restore path (never touches binary or session.meta).
   if [[ -n "$snapshot" ]]; then
-    restore_config_snapshot "$snapshot" || die "Restoring the configuration from $snapshot failed."
+    local rc=0
+    restore_config_snapshot "$snapshot" || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+      log_error "Restoring the configuration from $snapshot failed (exit $rc)."
+      exit "$rc"
+    fi
     log "Configuration restored from $snapshot. The proxyctl binary was not changed."
     return 0
   fi
 
+  # Session rollback: strict 5-step sequence (spec §4.3).
+  # Step 2: verify staged binary & sidecar BEFORE any write or candidate show.
+  verify_staged_binary_pair "$session" \
+    || die "Staged binary pair in $session failed verification (missing, non-regular, or hash mismatch); aborting without executing candidate or modifying config."
+
+  local pure_center_host=0
+  if install_json_is_pure_center; then
+    pure_center_host=1
+    local meta_from_ver=""
+    meta_from_ver="$(session_meta_get "$session/session.meta" from_version || true)"
+    if [[ -n "$meta_from_ver" && "$meta_from_ver" != "unknown" ]]; then
+      version_ge_semver "$meta_from_ver" "$PURE_CENTER_MIN_VERSION" \
+        || die "Refusing to roll back pure subscription center to '$meta_from_ver' (minimum required: $PURE_CENTER_MIN_VERSION); neither config nor live binary was modified."
+    fi
+  fi
+
+  # Step 3: Reality read-only show compatibility gate + baseline snapshot,
+  # then release L3 (keeping only L1) before Step 4.
+  local cand_tmp="" want_bin="" compat_rc=0 cand_ver=""
+  want_bin="$(session_meta_get "$session/session.meta" previous_binary_sha256 || true)"
+  cand_tmp="$(mktemp "/tmp/proxyctl-rollback-cand.XXXXXX")"
+  UPDATE_TMP_FILES=("$cand_tmp")
+  trap 'reap_active_bg; release_reality_lock; rm -f "${UPDATE_TMP_FILES[@]:-}"; exit 130' INT TERM
+  cp "$session/proxyctl.previous" "$cand_tmp" || { rm -f "$cand_tmp"; die "Cannot stage rollback candidate for compatibility check."; }
+  chmod 0700 "$cand_tmp"
+  if [[ "$(sha256_file "$cand_tmp" 2>/dev/null || true)" != "$want_bin" ]]; then
+    rm -f "$cand_tmp"
+    die "Staged rollback candidate checksum mismatch before compatibility check."
+  fi
+  if [[ "$pure_center_host" -eq 1 ]]; then
+    cand_ver="$(timeout -s KILL "$PROBE_TIMEOUT" "$cand_tmp" version </dev/null 2>/dev/null 6>&- 7>&- 8>&- 9>&- | tr -d '[:space:]' || true)"
+    if ! version_ge_semver "$cand_ver" "$PURE_CENTER_MIN_VERSION"; then
+      rm -f "$cand_tmp"
+      UPDATE_TMP_FILES=()
+      trap - INT TERM
+      die "Refusing to roll back pure subscription center to binary version '${cand_ver:-unknown}' (minimum required: $PURE_CENTER_MIN_VERSION); neither config nor live binary was modified."
+    fi
+  fi
+  compat_check_reality_candidate "$cand_tmp" center || compat_rc=$?
+  rm -f "$cand_tmp"
+  UPDATE_TMP_FILES=()
+  if [[ "$compat_rc" -ne 0 ]]; then
+    trap - INT TERM
+    die "Rollback target proxyctl failed Reality compatibility check (exit $compat_rc); neither config nor live binary was modified."
+  fi
+  release_reality_lock
+
+  # Step 4: inspect config_snapshot in session.meta and run restore if declared.
+  if ! grep -q '^config_snapshot=' "$session/session.meta"; then
+    trap - INT TERM
+    die "Session metadata $session/session.meta is missing config_snapshot field; refusing to replace binary."
+  fi
   local snapshot_name
   snapshot_name="$(session_meta_get "$session/session.meta" config_snapshot || true)"
-  if [[ -n "$snapshot_name" && -f "$session/$snapshot_name" ]]; then
-    restore_config_snapshot "$session/$snapshot_name" || die "Restoring the configuration from the session snapshot failed; the binary was not changed."
+  if [[ -z "$snapshot_name" ]]; then
+    log_warn "Session metadata explicitly records no configuration snapshot (binary-only upgrade); skipping configuration restore."
+  else
+    if [[ "$snapshot_name" == */* || "$snapshot_name" == "." || "$snapshot_name" == ".." ]]; then
+      trap - INT TERM
+      die "Invalid config_snapshot name '$snapshot_name' in $session/session.meta; refusing to replace binary."
+    fi
+    if [[ ! -f "$session/$snapshot_name" || -L "$session/$snapshot_name" ]]; then
+      trap - INT TERM
+      die "Declared configuration snapshot $session/$snapshot_name is missing or not a regular file; refusing to replace binary."
+    fi
+    local restore_rc=0
+    restore_config_snapshot "$session/$snapshot_name" || restore_rc=$?
+    if [[ "$restore_rc" -ne 0 ]]; then
+      trap - INT TERM
+      log_error "Restoring the configuration from the session snapshot failed (exit $restore_rc); the binary was not changed."
+      exit "$restore_rc"
+    fi
     log "Configuration restored from the session snapshot."
   fi
 
-  if [[ -f "$session/proxyctl.previous" ]]; then
-    restore_binary_pair "$session" || die "Restoring the previous proxyctl failed; $PROXYCTL_BIN needs manual attention."
-    log "The previous proxyctl and its checksum file were restored from $session."
-  else
-    log_warn "This session has no staged binary: only the configuration was rolled back, the proxyctl binary is unchanged."
+  # Step 5: re-acquire L3, re-verify role/txn/snapshot, atomically replace binary & sidecar.
+  acquire_reality_lock "before rollback binary replacement" \
+    || { trap - INT TERM; die "Could not acquire Reality instance lock before replacing binary; $PROXYCTL_BIN was not changed."; }
+  local after_snap=""
+  if ! require_subscription_center_role || ! require_no_pending_reality_txn || ! after_snap="$(snapshot_reality_assets)" || [[ "$after_snap" != "$REALITY_BASELINE_SNAPSHOT" ]]; then
+    release_reality_lock
+    trap - INT TERM
+    die "Host role or Reality instance state changed during rollback; refusing to replace $PROXYCTL_BIN."
   fi
+  if ! restore_binary_pair "$session"; then
+    release_reality_lock
+    trap - INT TERM
+    die "Restoring the previous proxyctl failed; $PROXYCTL_BIN needs manual attention."
+  fi
+  release_reality_lock
+  trap - INT TERM
+  log "The previous proxyctl and its checksum file were restored from $session."
   return 0
 }
 

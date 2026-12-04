@@ -58,6 +58,18 @@ if [[ -f "$INSTALL_JSON" ]]; then
   
   # Validate JSON structure using a simple grep or jq if available
   content=$(cat "$INSTALL_JSON")
+  if echo "$content" | grep -q '"mode": "center"'; then
+    assert_eq "has_mode_center" "yes" "yes"
+  else
+    assert_eq "has_mode_center" "no" "yes"
+  fi
+
+  if echo "$content" | grep -q '"singbox_config"'; then
+    assert_eq "no_singbox_config" "has_legacy_field" "absent"
+  else
+    assert_eq "no_singbox_config" "absent" "absent"
+  fi
+
   if echo "$content" | grep -q '"domain": "sub.example.com"'; then
     assert_eq "has_domain" "yes" "yes"
   else
