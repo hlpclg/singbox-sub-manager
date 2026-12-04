@@ -2,23 +2,32 @@ package monitor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/hlpclg/singbox-sub-manager/internal/health"
 )
 
+// ErrNoSingboxRuntime is returned by LoadRemoteChecks when no sing-box binary
+// is available on a pure subscription-center host (spec §7.2). The orchestrator
+// records remote_probe_skipped="no_singbox_runtime" without failing the cycle.
+var ErrNoSingboxRuntime = errors.New("no sing-box runtime available")
+
 type Orchestrator struct {
-	Repo             StateRepo
-	Checker          *EligibilityChecker
-	RunChecks        func(ctx context.Context, svcs ...string) []health.Result
-	LoadRemoteChecks func(ctx context.Context) ([]health.Check, error)
-	RunRemoteChecks  func(ctx context.Context, checks []health.Check) ([]health.Result, error)
-	Restart          func(ctx context.Context, svc string) error
-	Now              func() time.Time
-	CheckTimeout     time.Duration
-	RestartTimeout   time.Duration
-	RecheckTimeout   time.Duration
+	Repo               StateRepo
+	Checker            *EligibilityChecker
+	RunChecks          func(ctx context.Context, svcs ...string) []health.Result
+	LoadRemoteChecks   func(ctx context.Context) ([]health.Check, error)
+	RunRemoteChecks    func(ctx context.Context, checks []health.Check) ([]health.Result, error)
+	Restart            func(ctx context.Context, svc string) error
+	AcquireServiceLock func(ctx context.Context, svc string) (release func(), err error)
+	UseManagedServices bool
+	ManagedServices    []string
+	Now                func() time.Time
+	CheckTimeout       time.Duration
+	RestartTimeout     time.Duration
+	RecheckTimeout     time.Duration
 }
 
 type OrchestratorResult struct {
@@ -27,14 +36,22 @@ type OrchestratorResult struct {
 }
 
 type Report struct {
-	Status        string            `json:"status"`
-	Timestamp     string            `json:"timestamp"`
-	DurationMS    int64             `json:"duration_ms"`
-	Checks        []health.Result   `json:"checks"`
-	Decisions     map[string]string `json:"decisions"`
-	Actions       map[string]string `json:"actions,omitempty"`
-	Rechecks      []health.Result   `json:"rechecks,omitempty"`
-	RemoteSummary string            `json:"remote_summary,omitempty"`
+	Status             string            `json:"status"`
+	Timestamp          string            `json:"timestamp"`
+	DurationMS         int64             `json:"duration_ms"`
+	Checks             []health.Result   `json:"checks"`
+	Decisions          map[string]string `json:"decisions"`
+	Actions            map[string]string `json:"actions,omitempty"`
+	Rechecks           []health.Result   `json:"rechecks,omitempty"`
+	RemoteSummary      string            `json:"remote_summary,omitempty"`
+	RemoteProbeSkipped string            `json:"remote_probe_skipped,omitempty"`
+}
+
+func (o *Orchestrator) managedServices() []string {
+	if o.UseManagedServices {
+		return o.ManagedServices
+	}
+	return []string{"sing-box", "caddy"}
 }
 
 func (o *Orchestrator) RunOnce(ctx context.Context) OrchestratorResult {
@@ -86,15 +103,18 @@ func (o *Orchestrator) RunOnce(ctx context.Context) OrchestratorResult {
 
 	report.Checks = results
 
+	managed := o.managedServices()
 	checksMap := make(map[string]string)
 	for _, r := range results {
 		checksMap[r.ID] = string(r.Status)
 	}
-	for _, id := range []string{"service.singbox", "port.udp443", "service.caddy", "port.tcp80", "port.tcp443"} {
-		if _, ok := checksMap[id]; !ok {
-			report.Status = "internal_error"
-			report.DurationMS = o.Now().Sub(start).Milliseconds()
-			return OrchestratorResult{ExitCode: 3, Report: report}
+	for _, svc := range managed {
+		for _, id := range ServiceTriggers(svc) {
+			if _, ok := checksMap[id]; !ok {
+				report.Status = "internal_error"
+				report.DurationMS = o.Now().Sub(start).Milliseconds()
+				return OrchestratorResult{ExitCode: 3, Report: report}
+			}
 		}
 	}
 
@@ -104,9 +124,17 @@ func (o *Orchestrator) RunOnce(ctx context.Context) OrchestratorResult {
 		return OrchestratorResult{ExitCode: 3, Report: report}
 	}
 
-	newState, actions := Decide(state, checksMap, start, paused)
+	prevFailureCount := make(map[string]int, len(managed))
+	for _, svc := range managed {
+		if st := state.Services[svc]; st != nil {
+			prevFailureCount[svc] = st.FailureCount
+		}
+	}
+
+	newState, actions := DecideForServices(state, managed, checksMap, start, paused)
 	report.Actions = actions
-	for svc, triggers := range map[string][]string{"sing-box": singboxTriggers, "caddy": caddyTriggers} {
+	for _, svc := range managed {
+		triggers := ServiceTriggers(svc)
 		decision := "healthy"
 		for _, trigger := range triggers {
 			if checksMap[trigger] != string(health.StatusPass) {
@@ -123,8 +151,9 @@ func (o *Orchestrator) RunOnce(ctx context.Context) OrchestratorResult {
 	recoveryFailed := false
 	internalFailure := false
 
-	for svc, action := range actions {
-		if action != "recover" {
+	for _, svc := range managed {
+		action, ok := actions[svc]
+		if !ok || action != "recover" {
 			continue
 		}
 
@@ -134,6 +163,7 @@ func (o *Orchestrator) RunOnce(ctx context.Context) OrchestratorResult {
 		}
 
 		if o.Checker == nil || o.Checker.RunConfigCheck == nil || o.Checker.CheckPortOwner == nil {
+			newState.Services[svc].FailureCount = prevFailureCount[svc]
 			report.Actions[svc] = "preflight_failed_missing_checker"
 			continue
 		}
@@ -143,111 +173,134 @@ func (o *Orchestrator) RunOnce(ctx context.Context) OrchestratorResult {
 			continue
 		}
 
-		if err := o.Checker.CheckEligibility(ctx, svc); err != nil {
-			report.Actions[svc] = fmt.Sprintf("preflight_failed: %v", err)
-			continue
-		}
+		saveErr := func() error {
+			if o.AcquireServiceLock != nil {
+				rel, lockErr := o.AcquireServiceLock(ctx, svc)
+				if lockErr != nil {
+					// Spec §7.3: when L3 is busy, state is no longer Installed, or
+					// unfinished transaction exists, skip recovery without writing
+					// RecoveryInProgress, incrementing FailureCount, or setting cooldown.
+					newState.Services[svc].FailureCount = prevFailureCount[svc]
+					report.Actions[svc] = fmt.Sprintf("skipped: %v", lockErr)
+					return nil
+				}
+				if rel != nil {
+					defer rel()
+				}
+			}
 
-		newState.Services[svc].RecoveryInProgress = true
-		newState.Services[svc].LastRecoveryAt = start
-		newState.Services[svc].CooldownUntil = start.Add(30 * time.Minute)
+			if err := o.Checker.CheckEligibility(ctx, svc); err != nil {
+				// Spec §7.3: preflight/port-owner failure skips recovery without
+				// writing RecoveryInProgress, incrementing FailureCount, or setting cooldown.
+				newState.Services[svc].FailureCount = prevFailureCount[svc]
+				report.Actions[svc] = fmt.Sprintf("preflight_failed: %v", err)
+				return nil
+			}
 
-		if err := o.Repo.Save(newState); err != nil {
+			newState.Services[svc].RecoveryInProgress = true
+			newState.Services[svc].LastRecoveryAt = start
+			newState.Services[svc].CooldownUntil = start.Add(30 * time.Minute)
+
+			if err := o.Repo.Save(newState); err != nil {
+				return err
+			}
+
+			// Restart bounded by timeout
+			restartTimeout := o.RestartTimeout
+			if restartTimeout <= 0 {
+				restartTimeout = 30 * time.Second
+			}
+			restartCtx, restartCancel := context.WithTimeout(ctx, restartTimeout)
+			restartErr := o.Restart(restartCtx, svc)
+			restartCtxErr := restartCtx.Err()
+			restartCancel()
+
+			if restartCtxErr != nil {
+				newState.Services[svc].LastRecoveryResult = "fail"
+				if restartCtxErr == context.DeadlineExceeded {
+					report.Actions[svc] = "restart_timeout"
+				} else {
+					report.Actions[svc] = "restart_failed"
+				}
+				recoveryFailed = true
+			} else if restartErr != nil {
+				newState.Services[svc].LastRecoveryResult = "fail"
+				report.Actions[svc] = "restart_failed"
+				recoveryFailed = true
+			} else if ctx.Err() != nil {
+				report.Actions[svc] = "cancelled"
+				newState.Services[svc].LastRecoveryResult = "cancelled"
+				recoveryFailed = true
+			} else {
+				triggers := ServiceTriggers(svc)
+
+				recheckTimeout := o.RecheckTimeout
+				if recheckTimeout <= 0 {
+					recheckTimeout = 30 * time.Second
+				}
+				recheckCtx, recheckCancel := context.WithTimeout(ctx, recheckTimeout)
+				rechecks := o.RunChecks(recheckCtx, triggers...)
+				recheckErr := recheckCtx.Err()
+				recheckCancel()
+				report.Rechecks = append(report.Rechecks, rechecks...)
+				if ctx.Err() != nil || recheckErr != nil {
+					newState.Services[svc].LastRecoveryResult = "cancelled"
+					if recheckErr == context.DeadlineExceeded {
+						report.Actions[svc] = "recheck_timeout"
+					} else {
+						report.Actions[svc] = "recheck_cancelled"
+					}
+					recoveryFailed = true
+					newState.Services[svc].RecoveryInProgress = false
+					return nil
+				}
+
+				recheckFailed := false
+				recheckMissing := false
+				recheckMap := make(map[string]string)
+				for _, r := range rechecks {
+					recheckMap[r.ID] = string(r.Status)
+				}
+				for _, t := range triggers {
+					if st, ok := recheckMap[t]; !ok || st != "pass" {
+						recheckFailed = true
+						if !ok {
+							recheckMissing = true
+						}
+					}
+				}
+
+				if recheckFailed {
+					newState.Services[svc].LastRecoveryResult = "fail"
+					if recheckMissing {
+						report.Actions[svc] = "recheck_missing"
+					} else {
+						report.Actions[svc] = "recheck_failed"
+					}
+					recoveryFailed = true
+				} else {
+					newState.Services[svc].LastRecoveryResult = "pass"
+					newState.Services[svc].FailureCount = 0
+					report.Actions[svc] = "recovered"
+				}
+			}
+
+			newState.Services[svc].RecoveryInProgress = false
+			return nil
+		}()
+		if saveErr != nil {
 			report.Status = "internal_error"
 			report.DurationMS = o.Now().Sub(start).Milliseconds()
 			return OrchestratorResult{ExitCode: 3, Report: report}
 		}
-
-		// Restart bounded by timeout
-		restartTimeout := o.RestartTimeout
-		if restartTimeout <= 0 {
-			restartTimeout = 30 * time.Second
-		}
-		restartCtx, restartCancel := context.WithTimeout(ctx, restartTimeout)
-		restartErr := o.Restart(restartCtx, svc)
-		restartCtxErr := restartCtx.Err()
-		restartCancel()
-
-		if restartCtxErr != nil {
-			newState.Services[svc].LastRecoveryResult = "fail"
-			if restartCtxErr == context.DeadlineExceeded {
-				report.Actions[svc] = "restart_timeout"
-			} else {
-				report.Actions[svc] = "restart_failed"
-			}
-			recoveryFailed = true
-		} else if restartErr != nil {
-			newState.Services[svc].LastRecoveryResult = "fail"
-			report.Actions[svc] = "restart_failed"
-			recoveryFailed = true
-		} else if ctx.Err() != nil {
-			report.Actions[svc] = "cancelled"
-			newState.Services[svc].LastRecoveryResult = "cancelled"
-			recoveryFailed = true
-		} else {
-			var triggers []string
-			if svc == "sing-box" {
-				triggers = singboxTriggers
-			} else {
-				triggers = caddyTriggers
-			}
-
-			recheckTimeout := o.RecheckTimeout
-			if recheckTimeout <= 0 {
-				recheckTimeout = 30 * time.Second
-			}
-			recheckCtx, recheckCancel := context.WithTimeout(ctx, recheckTimeout)
-			rechecks := o.RunChecks(recheckCtx, triggers...)
-			recheckErr := recheckCtx.Err()
-			recheckCancel()
-			report.Rechecks = append(report.Rechecks, rechecks...)
-			if ctx.Err() != nil || recheckErr != nil {
-				newState.Services[svc].LastRecoveryResult = "cancelled"
-				if recheckErr == context.DeadlineExceeded {
-					report.Actions[svc] = "recheck_timeout"
-				} else {
-					report.Actions[svc] = "recheck_cancelled"
-				}
-				recoveryFailed = true
-				newState.Services[svc].RecoveryInProgress = false
-				continue
-			}
-
-			recheckFailed := false
-			recheckMissing := false
-			recheckMap := make(map[string]string)
-			for _, r := range rechecks {
-				recheckMap[r.ID] = string(r.Status)
-			}
-			for _, t := range triggers {
-				if st, ok := recheckMap[t]; !ok || st != "pass" {
-					recheckFailed = true
-					if !ok {
-						recheckMissing = true
-					}
-				}
-			}
-
-			if recheckFailed {
-				newState.Services[svc].LastRecoveryResult = "fail"
-				if recheckMissing {
-					report.Actions[svc] = "recheck_missing"
-				} else {
-					report.Actions[svc] = "recheck_failed"
-				}
-				recoveryFailed = true
-			} else {
-				newState.Services[svc].LastRecoveryResult = "pass"
-				newState.Services[svc].FailureCount = 0
-				report.Actions[svc] = "recovered"
-			}
-		}
-
-		newState.Services[svc].RecoveryInProgress = false
 	}
-	for svc, svcState := range newState.Services {
+	for _, svc := range managed {
+		svcState := newState.Services[svc]
 		if action, ok := report.Actions[svc]; ok {
 			report.Decisions[svc] = action
+			continue
+		}
+		if svcState == nil {
 			continue
 		}
 		if paused && svcState.LastCheckResult != "pass" {
@@ -304,8 +357,13 @@ func (o *Orchestrator) RunOnce(ctx context.Context) OrchestratorResult {
 		defer remoteCancel()
 		remoteChecks, err := o.LoadRemoteChecks(remoteCtx)
 		if err != nil {
-			report.RemoteSummary = fmt.Sprintf("load failed: %v", err)
-			remoteFailed = true
+			if errors.Is(err, ErrNoSingboxRuntime) {
+				report.RemoteProbeSkipped = "no_singbox_runtime"
+				report.RemoteSummary = "skipped: no_singbox_runtime"
+			} else {
+				report.RemoteSummary = fmt.Sprintf("load failed: %v", err)
+				remoteFailed = true
+			}
 		} else {
 			cancelledRemote := remoteCtx.Err() != nil || ctx.Err() != nil
 			if cancelledRemote {

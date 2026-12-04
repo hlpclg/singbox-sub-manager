@@ -29,10 +29,7 @@ type State struct {
 }
 
 func InitialState() State {
-	return State{SchemaVersion: 1, Services: map[string]*ServiceState{
-		"sing-box": {},
-		"caddy":    {},
-	}}
+	return State{SchemaVersion: 1, Services: map[string]*ServiceState{}}
 }
 
 func (s *State) Validate() error {
@@ -41,11 +38,6 @@ func (s *State) Validate() error {
 	}
 	if s.Services == nil {
 		return fmt.Errorf("services missing")
-	}
-	for _, svc := range []string{"sing-box", "caddy"} {
-		if s.Services[svc] == nil {
-			return fmt.Errorf("service state missing: %s", svc)
-		}
 	}
 	for svc, st := range s.Services {
 		if st == nil {
@@ -87,6 +79,9 @@ func (r *fileStateRepo) IsPaused() (bool, error) {
 }
 
 func (r *fileStateRepo) Pause() error {
+	if err := os.MkdirAll(filepath.Dir(r.pausePath), 0700); err != nil {
+		return err
+	}
 	f, err := os.OpenFile(r.pausePath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
 	if err != nil {
 		if os.IsExist(err) {
@@ -160,6 +155,9 @@ func (r *fileStateRepo) Save(s State) error {
 	}
 
 	dir := filepath.Dir(r.jsonPath)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
 	f, err := os.CreateTemp(dir, "state-*.json.tmp")
 	if err != nil {
 		return err

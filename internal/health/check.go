@@ -75,6 +75,29 @@ type Config struct {
 	Token    string
 	TokenErr error
 
+	// UninitializedSubscription is true ONLY when subscription center role is
+	// StatusYes and default nodes.conf parses cleanly with 0 enabled nodes.
+	// In that state, missing subscription artifacts and HTTP 404 degrade to
+	// StatusWarn with CodeUninitializedSubscription instead of StatusFail.
+	UninitializedSubscription bool
+
+	// SubscriptionStateError, when non-empty, forces subscription.clash,
+	// subscription.sr, and http.subscription to report StatusFail even if
+	// stale files still exist on disk (spec §5.3: missing/corrupt nodes.conf
+	// or StatusUncertain must always FAIL).
+	SubscriptionStateError string
+
+	// Standalone Reality instance probe parameters (populated when Reality is Installed).
+	RealityPort       int
+	RealityAddr       string // test seam; defaults to 127.0.0.1:<RealityPort>
+	RealityConfig     string // /etc/proxyctl-reality/config.json
+	RealitySingboxBin string // manifest-registered private sing-box binary
+
+	// Standalone Hysteria2 instance probe parameters (populated when Hy2 is Installed).
+	Hy2Port       int
+	Hy2Config     string // /etc/proxyctl-hy2/config.json
+	Hy2SingboxBin string // manifest-registered private sing-box binary
+
 	// Local probe seams. Empty strings mean use the production defaults.
 	ProcNetUDP      []string       // default {/proc/net/udp, /proc/net/udp6}
 	TCP443Addr      string         // default 127.0.0.1:443

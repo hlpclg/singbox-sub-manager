@@ -83,6 +83,9 @@ func (c fileCheck) Run(ctx context.Context, cfg Config) Result {
 	if ctx.Err() != nil {
 		return Result{ID: c.ID(), Name: c.Name(), Status: StatusFail, Message: "cancelled"}
 	}
+	if cfg.SubscriptionStateError != "" {
+		return Result{ID: c.ID(), Name: c.Name(), Status: StatusFail, Message: cfg.SubscriptionStateError}
+	}
 	if cfg.TokenErr != nil || !ValidToken(cfg.Token) {
 		// Cascade failure when token is unavailable or errored out.
 		return Result{ID: c.ID(), Name: c.Name(), Status: StatusFail, Message: "token unavailable"}
@@ -97,6 +100,15 @@ func (c fileCheck) Run(ctx context.Context, cfg Config) Result {
 	info, err := statFn(path)
 	if err != nil {
 		if os.IsNotExist(err) {
+			if cfg.UninitializedSubscription {
+				return Result{
+					ID:      c.ID(),
+					Name:    c.Name(),
+					Status:  StatusWarn,
+					Code:    CodeUninitializedSubscription,
+					Message: "no enabled nodes published yet",
+				}
+			}
 			return Result{ID: c.ID(), Name: c.Name(), Status: StatusFail, Message: "missing"}
 		}
 		return Result{ID: c.ID(), Name: c.Name(), Status: StatusFail, Message: "unreadable"}

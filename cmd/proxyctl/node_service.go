@@ -25,20 +25,33 @@ import (
 	"time"
 
 	"github.com/hlpclg/singbox-sub-manager/internal/hostlock"
+	"github.com/hlpclg/singbox-sub-manager/internal/hy2node"
 	"github.com/hlpclg/singbox-sub-manager/internal/realitynode"
 	"github.com/hlpclg/singbox-sub-manager/internal/role"
 )
 
-// showLockWait is spec §8's "show只取L3,最长等待10秒".
+// showLockWait is spec §8's "show只取L3/L4,最长等待10秒".
 const showLockWait = 10 * time.Second
 
 func nodeServiceUsage(w io.Writer) {
 	fmt.Fprintln(w, "usage: proxyctl node service <install|reinstall|show|uninstall|recover> [args]")
-	fmt.Fprintln(w, "  install   --name NAME --server ADDR [--port PORT] [--sni SNI]")
-	fmt.Fprintln(w, "  reinstall [--singbox-version V --singbox-sha256 H]")
-	fmt.Fprintln(w, "  show")
-	fmt.Fprintln(w, "  uninstall [--purge [--export-backup PATH]]")
-	fmt.Fprintln(w, "  recover   [--abandon]")
+	fmt.Fprintln(w, "  install   [--type vless-reality|hysteria2] --name NAME --server ADDR [--port PORT] [--sni SNI]")
+	fmt.Fprintln(w, "  reinstall [--type vless-reality|hysteria2] [--singbox-version V --singbox-sha256 H]")
+	fmt.Fprintln(w, "  show      [--type vless-reality|hysteria2]")
+	fmt.Fprintln(w, "  uninstall [--type vless-reality|hysteria2] [--purge [--export-backup PATH]]")
+	fmt.Fprintln(w, "  recover   [--type vless-reality|hysteria2] [--abandon]")
+}
+
+func parseServiceType(parsed StrictArgs) (string, error) {
+	if !parsed.Set["type"] {
+		return "vless-reality", nil
+	}
+	switch parsed.Values["type"] {
+	case "vless-reality", "hysteria2":
+		return parsed.Values["type"], nil
+	default:
+		return "", fmt.Errorf("unknown --type %q (want vless-reality or hysteria2)", parsed.Values["type"])
+	}
 }
 
 func cmdNodeService(args []string, stdout, stderr io.Writer) int {
@@ -77,11 +90,14 @@ func cmdNodeService(args []string, stdout, stderr io.Writer) int {
 // tests replace newServiceRuntime wholesale so they need neither root, nor
 // /run/lock, nor a real host (spec §14.1/§14.3).
 type serviceRuntime struct {
-	geteuid    func() int
-	detectRole func() role.Result
-	acquire    func(ctx context.Context, levels ...hostlock.Level) (*hostlock.Lease, error)
-	newEnv     func() *realitynode.Env
-	newContext func() (context.Context, context.CancelFunc)
+	geteuid      func() int
+	detectRole   func() role.Result
+	acquire      func(ctx context.Context, levels ...hostlock.Level) (*hostlock.Lease, error)
+	newEnv       func() *realitynode.Env
+	newHy2Env    func() *hy2node.Env
+	newContext   func() (context.Context, context.CancelFunc)
+	runInstall   func(ctx context.Context, env *realitynode.Env, plan realitynode.InstallPlan) realitynode.Result
+	runReinstall func(ctx context.Context, env *realitynode.Env, plan realitynode.ReinstallPlan) realitynode.Result
 }
 
 var newServiceRuntime = productionServiceRuntime
@@ -96,8 +112,39 @@ func productionServiceRuntime() serviceRuntime {
 			return hostlock.Acquire(ctx, hostlock.ProdPaths(), hostlock.AcquireOptions{}, levels...)
 		},
 		newEnv:     productionServiceEnv,
+		newHy2Env:  productionHy2Env,
 		newContext: installBaseContext,
 	}
+}
+
+func productionHy2Env() *hy2node.Env {
+	runner := realitynode.ExecRunner{}
+	return &hy2node.Env{
+		Roots:           hy2node.ProdRoots(),
+		FS:              hy2node.OSStateFS(),
+		TrustedOwnerUID: 0,
+		TrustedOwnerGID: 0,
+		GOARCH:          runtime.GOARCH,
+		ProxyctlVersion: Version,
+		Systemd:         realitynode.Systemctl{Runner: runner},
+	}
+}
+
+func (rt serviceRuntime) hy2Env() *hy2node.Env {
+	if rt.newHy2Env != nil {
+		return rt.newHy2Env()
+	}
+	return productionHy2Env()
+}
+
+func reportHy2Result(r hy2node.Result, stdout, stderr io.Writer) int {
+	if r.Stdout != "" {
+		fmt.Fprint(stdout, r.Stdout)
+	}
+	if r.Stderr != "" {
+		fmt.Fprint(stderr, r.Stderr)
+	}
+	return r.ExitCode
 }
 
 // installBaseContext wires SIGINT/SIGTERM cancellation (spec §13.3:
@@ -127,15 +174,38 @@ func (rt serviceRuntime) requireRoot(stderr io.Writer) bool {
 	return true
 }
 
-// requireSubscriptionCenterNo implements spec §8.1/§8.2's role check
-// ("订阅中心为否"), used both before locking (quick precheck) and again
-// after (取锁后复查, per §8's own table). The role line itself goes to
-// stderr only (spec §4.1: "角色行写到stderr").
-func (rt serviceRuntime) requireSubscriptionCenterNo(stderr io.Writer) bool {
+// requireKnownRole implements spec §4.2 item 1's role check: StatusUncertain
+// is refused; StatusYes and StatusNo are both allowed (port 80/443 exclusion
+// applies when StatusYes). The role line goes to stderr only.
+func (rt serviceRuntime) requireKnownRole(stderr io.Writer) (role.Status, bool) {
 	result := rt.detectRole()
 	fmt.Fprintf(stderr, "subscription center role: %s\n", roleStatusString(result))
-	if result.Status != role.StatusNo {
-		fmt.Fprintln(stderr, "error: this host's subscription-center role is not 'no'; refusing to run a node service command here")
+	if result.Status == role.StatusUncertain {
+		fmt.Fprintln(stderr, "error: this host's subscription-center role is uncertain; resolve the inconsistency before managing a local node service")
+		return result.Status, false
+	}
+	return result.Status, true
+}
+
+func checkCohostRealityPort(roleStatus role.Status, port int, stderr io.Writer) bool {
+	if roleStatus == role.StatusYes && (port == 80 || port == 443) {
+		fmt.Fprintf(stderr, "error: port %d is reserved by the local subscription center (TCP 80/443); choose a different port (for example --port 8443)\n", port)
+		return false
+	}
+	return true
+}
+
+func checkCohostExistingRealityPort(roleStatus role.Status, env *realitynode.Env, stderr io.Writer) bool {
+	if roleStatus != role.StatusYes {
+		return true
+	}
+	port, err := readTrustedRealityListenPort(env.Roots, env.FS)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: cannot verify Reality instance listen_port on this subscription center (%v); refusing to reinstall\n", err)
+		return false
+	}
+	if port == 80 || port == 443 {
+		fmt.Fprintf(stderr, "error: existing Reality instance uses port %d, which conflicts with the local subscription center (TCP 80/443); run `proxyctl node service uninstall --purge` and install with a non-80/443 port (for example --port 8443)\n", port)
 		return false
 	}
 	return true
@@ -255,10 +325,11 @@ func reportServiceResult(r realitynode.Result, stdout, stderr io.Writer) int {
 func cmdNodeServiceInstall(args []string, stdout, stderr io.Writer) int {
 	rt := newServiceRuntime()
 	if IsHelpOnly(args) {
-		fmt.Fprintln(stdout, "usage: proxyctl node service install --name NAME --server ADDR [--port PORT] [--sni SNI]")
+		fmt.Fprintln(stdout, "usage: proxyctl node service install [--type vless-reality|hysteria2] --name NAME --server ADDR [--port PORT] [--sni SNI]")
 		return 0
 	}
 	specs := []FlagSpec{
+		{Name: "type", Kind: FlagString},
 		{Name: "name", Kind: FlagString},
 		{Name: "server", Kind: FlagString},
 		{Name: "port", Kind: FlagString},
@@ -269,6 +340,10 @@ func cmdNodeServiceInstall(args []string, stdout, stderr io.Writer) int {
 	if err == nil {
 		err = CheckAbandonPlacement(parsed, false)
 	}
+	svcType := "vless-reality"
+	if err == nil {
+		svcType, err = parseServiceType(parsed)
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return 2
@@ -277,9 +352,16 @@ func cmdNodeServiceInstall(args []string, stdout, stderr io.Writer) int {
 	server := parsed.Values["server"]
 	sni := parsed.Values["sni"]
 	if sni == "" {
-		sni = realitynode.DefaultSNI
+		if svcType == "hysteria2" {
+			sni = hy2node.DefaultSNI
+		} else {
+			sni = realitynode.DefaultSNI
+		}
 	}
 	port := realitynode.DefaultPort
+	if svcType == "hysteria2" {
+		port = hy2node.DefaultPort
+	}
 	if v, ok := parsed.Values["port"]; ok {
 		p, perr := strconv.Atoi(v)
 		if perr != nil {
@@ -296,6 +378,38 @@ func cmdNodeServiceInstall(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "error:", err)
 		return 2
 	}
+
+	if svcType == "hysteria2" {
+		hy2Params := hy2node.InstallParams{Name: name, Server: server, Port: port, SNI: sni}
+		if err := hy2node.ValidateInstallParams(hy2Params); err != nil {
+			fmt.Fprintln(stderr, "error:", err)
+			return 2
+		}
+		if !rt.requireRoot(stderr) {
+			return 1
+		}
+		roleStatus, ok := rt.requireKnownRole(stderr)
+		if !ok {
+			return 1
+		}
+		ctx, cancel := rt.newContext()
+		defer cancel()
+		lease, err := rt.acquire(ctx, hostlock.L1, hostlock.L4)
+		if err != nil {
+			fmt.Fprintln(stderr, "error: another operation is in progress:", err)
+			return 1
+		}
+		defer lease.Release()
+		roleStatus, ok = rt.requireKnownRole(stderr)
+		if !ok {
+			return 1
+		}
+		code := reportHy2Result(hy2node.Install(ctx, rt.hy2Env(), hy2node.InstallPlan{Params: hy2Params}), stdout, stderr)
+		if code == 0 && roleStatus == role.StatusYes {
+			fmt.Fprintln(stderr, "hint: this host is a subscription center; you can run the command above directly on this host")
+		}
+		return code
+	}
 	// Parameter validation belongs to the parsing stage (spec §4.5, G2): a
 	// bad value is a usage error (2) reported before root detection, locks
 	// or any network call.
@@ -311,7 +425,8 @@ func cmdNodeServiceInstall(args []string, stdout, stderr io.Writer) int {
 	if !rt.requireRoot(stderr) {
 		return 1
 	}
-	if !rt.requireSubscriptionCenterNo(stderr) {
+	roleStatus, ok := rt.requireKnownRole(stderr)
+	if !ok || !checkCohostRealityPort(roleStatus, port, stderr) {
 		return 1
 	}
 
@@ -332,11 +447,20 @@ func cmdNodeServiceInstall(args []string, stdout, stderr io.Writer) int {
 	}
 	defer lease.Release()
 
-	if !rt.requireSubscriptionCenterNo(stderr) {
+	roleStatus, ok = rt.requireKnownRole(stderr)
+	if !ok || !checkCohostRealityPort(roleStatus, port, stderr) {
 		return 1
 	}
-	result := realitynode.RunInstall(ctx, env, plan)
-	return reportServiceResult(result, stdout, stderr)
+	runFn := rt.runInstall
+	if runFn == nil {
+		runFn = realitynode.RunInstall
+	}
+	result := runFn(ctx, env, plan)
+	code := reportServiceResult(result, stdout, stderr)
+	if code == 0 && roleStatus == role.StatusYes {
+		fmt.Fprintln(stderr, "hint: this host is a subscription center; you can run the command above directly on this host")
+	}
+	return code
 }
 
 // --- reinstall ---
@@ -344,10 +468,11 @@ func cmdNodeServiceInstall(args []string, stdout, stderr io.Writer) int {
 func cmdNodeServiceReinstall(args []string, stdout, stderr io.Writer) int {
 	rt := newServiceRuntime()
 	if IsHelpOnly(args) {
-		fmt.Fprintln(stdout, "usage: proxyctl node service reinstall [--singbox-version V --singbox-sha256 H]")
+		fmt.Fprintln(stdout, "usage: proxyctl node service reinstall [--type vless-reality|hysteria2] [--singbox-version V --singbox-sha256 H]")
 		return 0
 	}
 	specs := []FlagSpec{
+		{Name: "type", Kind: FlagString},
 		{Name: "singbox-version", Kind: FlagString},
 		{Name: "singbox-sha256", Kind: FlagString},
 		{Name: "abandon", Kind: FlagBool}, // recognised only to reject it with CheckAbandonPlacement's message
@@ -357,6 +482,10 @@ func cmdNodeServiceReinstall(args []string, stdout, stderr io.Writer) int {
 	parsed, err := StrictScan(args, specs, 0)
 	if err == nil {
 		err = CheckAbandonPlacement(parsed, false)
+	}
+	svcType := "vless-reality"
+	if err == nil {
+		svcType, err = parseServiceType(parsed)
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
@@ -373,12 +502,34 @@ func cmdNodeServiceReinstall(args []string, stdout, stderr io.Writer) int {
 	if !rt.requireRoot(stderr) {
 		return 1
 	}
-	if !rt.requireSubscriptionCenterNo(stderr) {
+	roleStatus, ok := rt.requireKnownRole(stderr)
+	if !ok {
 		return 1
 	}
 
 	ctx, cancel := rt.newContext()
 	defer cancel()
+
+	if svcType == "hysteria2" {
+		lease, err := rt.acquire(ctx, hostlock.L1, hostlock.L4)
+		if err != nil {
+			fmt.Fprintln(stderr, "error: another operation is in progress:", err)
+			return 1
+		}
+		defer lease.Release()
+		roleStatus, ok = rt.requireKnownRole(stderr)
+		if !ok {
+			return 1
+		}
+		code := reportHy2Result(hy2node.Reinstall(ctx, rt.hy2Env(), hy2node.ReinstallPlan{
+			SingboxVersion: parsed.Values["singbox-version"],
+			SingboxSHA256:  parsed.Values["singbox-sha256"],
+		}), stdout, stderr)
+		if code == 0 && roleStatus == role.StatusYes {
+			fmt.Fprintln(stderr, "hint: this host is a subscription center; you can run the command above directly on this host")
+		}
+		return code
+	}
 
 	env := rt.newEnv()
 	plan, err := realitynode.PrecheckReinstall(ctx, env, realitynode.ReinstallParams{
@@ -389,6 +540,9 @@ func cmdNodeServiceReinstall(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
+	if !checkCohostExistingRealityPort(roleStatus, env, stderr) {
+		return 1
+	}
 
 	lease, err := rt.acquire(ctx, hostlock.L1, hostlock.L3)
 	if err != nil {
@@ -397,11 +551,20 @@ func cmdNodeServiceReinstall(args []string, stdout, stderr io.Writer) int {
 	}
 	defer lease.Release()
 
-	if !rt.requireSubscriptionCenterNo(stderr) {
+	roleStatus, ok = rt.requireKnownRole(stderr)
+	if !ok || !checkCohostExistingRealityPort(roleStatus, env, stderr) {
 		return 1
 	}
-	result := realitynode.RunReinstall(ctx, env, plan)
-	return reportServiceResult(result, stdout, stderr)
+	runFn := rt.runReinstall
+	if runFn == nil {
+		runFn = realitynode.RunReinstall
+	}
+	result := runFn(ctx, env, plan)
+	code := reportServiceResult(result, stdout, stderr)
+	if code == 0 && roleStatus == role.StatusYes {
+		fmt.Fprintln(stderr, "hint: this host is a subscription center; you can run the command above directly on this host")
+	}
+	return code
 }
 
 // --- show ---
@@ -409,12 +572,19 @@ func cmdNodeServiceReinstall(args []string, stdout, stderr io.Writer) int {
 func cmdNodeServiceShow(args []string, stdout, stderr io.Writer) int {
 	rt := newServiceRuntime()
 	if IsHelpOnly(args) {
-		fmt.Fprintln(stdout, "usage: proxyctl node service show")
+		fmt.Fprintln(stdout, "usage: proxyctl node service show [--type vless-reality|hysteria2]")
 		return 0
 	}
-	showParsed, err := StrictScan(args, []FlagSpec{{Name: "abandon", Kind: FlagBool}}, 0)
+	showParsed, err := StrictScan(args, []FlagSpec{
+		{Name: "type", Kind: FlagString},
+		{Name: "abandon", Kind: FlagBool},
+	}, 0)
 	if err == nil {
 		err = CheckAbandonPlacement(showParsed, false)
+	}
+	svcType := "vless-reality"
+	if err == nil {
+		svcType, err = parseServiceType(showParsed)
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
@@ -428,6 +598,15 @@ func cmdNodeServiceShow(args []string, stdout, stderr io.Writer) int {
 	defer cancelBase()
 	ctx, cancel := context.WithTimeout(base, showLockWait)
 	defer cancel()
+	if svcType == "hysteria2" {
+		lease, err := rt.acquire(ctx, hostlock.L4)
+		if err != nil {
+			fmt.Fprintln(stderr, "error: another operation is in progress:", err)
+			return 1
+		}
+		defer lease.Release()
+		return reportHy2Result(hy2node.Show(context.Background(), rt.hy2Env()), stdout, stderr)
+	}
 	lease, err := rt.acquire(ctx, hostlock.L3)
 	if err != nil {
 		fmt.Fprintln(stderr, "error: another operation is in progress:", err)
@@ -445,10 +624,11 @@ func cmdNodeServiceShow(args []string, stdout, stderr io.Writer) int {
 func cmdNodeServiceUninstall(args []string, stdout, stderr io.Writer) int {
 	rt := newServiceRuntime()
 	if IsHelpOnly(args) {
-		fmt.Fprintln(stdout, "usage: proxyctl node service uninstall [--purge [--export-backup PATH]]")
+		fmt.Fprintln(stdout, "usage: proxyctl node service uninstall [--type vless-reality|hysteria2] [--purge [--export-backup PATH]]")
 		return 0
 	}
 	specs := []FlagSpec{
+		{Name: "type", Kind: FlagString},
 		{Name: "purge", Kind: FlagBool},
 		{Name: "export-backup", Kind: FlagString},
 		{Name: "abandon", Kind: FlagBool}, // recognised only to reject it with CheckAbandonPlacement's message
@@ -456,6 +636,10 @@ func cmdNodeServiceUninstall(args []string, stdout, stderr io.Writer) int {
 	parsed, err := StrictScan(args, specs, 0)
 	if err == nil {
 		err = CheckAbandonPlacement(parsed, false)
+	}
+	svcType := "vless-reality"
+	if err == nil {
+		svcType, err = parseServiceType(parsed)
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
@@ -484,7 +668,7 @@ func cmdNodeServiceUninstall(args []string, stdout, stderr io.Writer) int {
 	}
 	params := realitynode.UninstallParams{Purge: purge, ExportPath: exportPath}
 
-	// Spec §8 order: parse -> root -> quick precheck -> lock (L1 then L3) ->
+	// Spec §8 order: parse -> root -> quick precheck -> lock (L1 then L3/L4) ->
 	// recheck -> transaction. uninstall/purge recheck only the instance state
 	// (§8's table), so — unlike install/reinstall — no role detection.
 	if !rt.requireRoot(stderr) {
@@ -492,6 +676,16 @@ func cmdNodeServiceUninstall(args []string, stdout, stderr io.Writer) int {
 	}
 	ctx, cancel := rt.newContext()
 	defer cancel()
+
+	if svcType == "hysteria2" {
+		lease, err := rt.acquire(ctx, hostlock.L1, hostlock.L4)
+		if err != nil {
+			fmt.Fprintln(stderr, "error: another operation is in progress:", err)
+			return 1
+		}
+		defer lease.Release()
+		return reportHy2Result(hy2node.Uninstall(ctx, rt.hy2Env(), hy2node.UninstallPlan{Purge: purge, ExportBackup: exportPath}), stdout, stderr)
+	}
 
 	env := rt.newEnv()
 	plan, err := realitynode.PrecheckUninstall(ctx, env, params)
@@ -515,12 +709,19 @@ func cmdNodeServiceUninstall(args []string, stdout, stderr io.Writer) int {
 func cmdNodeServiceRecover(args []string, stdout, stderr io.Writer) int {
 	rt := newServiceRuntime()
 	if IsHelpOnly(args) {
-		fmt.Fprintln(stdout, "usage: proxyctl node service recover [--abandon]")
+		fmt.Fprintln(stdout, "usage: proxyctl node service recover [--type vless-reality|hysteria2] [--abandon]")
 		return 0
 	}
-	parsed, err := StrictScan(args, []FlagSpec{{Name: "abandon", Kind: FlagBool}}, 0)
+	parsed, err := StrictScan(args, []FlagSpec{
+		{Name: "type", Kind: FlagString},
+		{Name: "abandon", Kind: FlagBool},
+	}, 0)
 	if err == nil {
 		err = CheckAbandonPlacement(parsed, true)
+	}
+	svcType := "vless-reality"
+	if err == nil {
+		svcType, err = parseServiceType(parsed)
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
@@ -533,6 +734,16 @@ func cmdNodeServiceRecover(args []string, stdout, stderr io.Writer) int {
 	}
 	ctx, cancel := rt.newContext()
 	defer cancel()
+
+	if svcType == "hysteria2" {
+		lease, err := rt.acquire(ctx, hostlock.L1, hostlock.L4)
+		if err != nil {
+			fmt.Fprintln(stderr, "error: another operation is in progress:", err)
+			return 1
+		}
+		defer lease.Release()
+		return reportHy2Result(hy2node.Recover(ctx, rt.hy2Env(), hy2node.RecoverPlan{Abandon: parsed.Bool("abandon")}), stdout, stderr)
+	}
 
 	env := rt.newEnv()
 	if err := realitynode.PrecheckRecover(env); err != nil {

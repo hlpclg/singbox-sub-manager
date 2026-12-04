@@ -14,8 +14,10 @@ import (
 	"time"
 
 	"github.com/hlpclg/singbox-sub-manager/internal/backup"
+	"github.com/hlpclg/singbox-sub-manager/internal/filelock"
 	"github.com/hlpclg/singbox-sub-manager/internal/health"
 	"github.com/hlpclg/singbox-sub-manager/internal/hostlock"
+	"github.com/hlpclg/singbox-sub-manager/internal/hy2node"
 	"github.com/hlpclg/singbox-sub-manager/internal/monitor"
 	"github.com/hlpclg/singbox-sub-manager/internal/realitynode"
 )
@@ -41,8 +43,7 @@ const (
 // serviceForPath maps an archived configuration file to the service that has
 // to be restarted when it changes.
 var serviceForPath = map[string]string{
-	"etc/sing-box/config.json": "sing-box",
-	"etc/caddy/Caddyfile":      "caddy",
+	"etc/caddy/Caddyfile": "caddy",
 }
 
 const (
@@ -69,23 +70,31 @@ type backupEnv struct {
 	restore      func(context.Context, string, backup.RestoreOptions) (backup.Result, error)
 	rollback     func(context.Context, *backup.RollbackSnapshot, backup.RollbackOptions) (backup.RollbackResult, error)
 	cleanup      func(context.Context, *backup.RollbackSnapshot) error
+	newL1Lock    func() backup.Locker
+	adoptL1      func(fd int, path string) (backup.LockLease, error)
+	lockPaths    hostlock.Paths
 	newLock      func() backup.Locker
 	newL3Lock    func() backup.Locker
+	newL4Lock    func() backup.Locker
 	restart      func(context.Context, string) error
 	recheck      func(context.Context, ...string) []health.Result
 
 	lockRetryInterval time.Duration
+	l1MaxWait         time.Duration
 	lockMaxWait       time.Duration
 	l3MaxWait         time.Duration
+	l4MaxWait         time.Duration
 	restartTimeout    time.Duration
 	recheckTimeout    time.Duration
 
 	// Reverse-guard inputs shared with node.go's default-nodes.conf lock
-	// (spec §11.5): independent restore takes L2 then L3 and, while
-	// holding L3, must refuse when this host shows any trace of a Reality
-	// node instance or a leftover publish transaction.
+	// (spec §4.2): restore takes L1 -> L2 -> L3 -> L4 and, while holding
+	// L3/L4, refuses unfinished Reality/Hy2 transactions or inconsistent
+	// traces, plus any 80/443 Reality instance.
 	realityRoots    realitynode.Roots
 	realityFS       realitynode.StateFS
+	hy2Roots        hy2node.Roots
+	hy2FS           hy2node.StateFS
 	publishTxnDir   string
 	publishTombGlob string
 }
@@ -106,19 +115,29 @@ func productionBackupEnv() backupEnv {
 		restore:      backup.Restore,
 		rollback:     backup.Rollback,
 		cleanup:      backup.CleanupSnapshot,
-		newLock:      func() backup.Locker { return monitor.NewFileLock(recoveryLockPath) },
-		newL3Lock:    func() backup.Locker { return monitor.NewFileLock(hostlock.ProdPaths().L3) },
-		restart:      monitor.RestartService,
-		recheck:      runServiceChecks,
+		lockPaths:    hostlock.ProdPaths(),
+		newL1Lock:    func() backup.Locker { return filelock.New(hostlock.ProdPaths().L1) },
+		adoptL1: func(fd int, path string) (backup.LockLease, error) {
+			return filelock.AdoptInherited(fd, path)
+		},
+		newLock:   func() backup.Locker { return filelock.New(recoveryLockPath) },
+		newL3Lock: func() backup.Locker { return filelock.New(hostlock.ProdPaths().L3) },
+		newL4Lock: func() backup.Locker { return filelock.New(hostlock.ProdPaths().L4) },
+		restart:   monitor.RestartService,
+		recheck:   runServiceChecks,
 
 		lockRetryInterval: backup.DefaultLockRetryInterval,
+		l1MaxWait:         hostlock.DefaultMaxWait(hostlock.L1),
 		lockMaxWait:       backup.DefaultLockMaxWait,
 		l3MaxWait:         hostlock.DefaultMaxWait(hostlock.L3),
+		l4MaxWait:         hostlock.DefaultMaxWait(hostlock.L4),
 		restartTimeout:    30 * time.Second,
 		recheckTimeout:    30 * time.Second,
 
 		realityRoots:    realitynode.ProdRoots(),
 		realityFS:       realitynode.OSStateFS(),
+		hy2Roots:        hy2node.ProdRoots(),
+		hy2FS:           hy2node.OSStateFS(),
 		publishTxnDir:   publishTxnDir,
 		publishTombGlob: publishTombGlob,
 	}
@@ -132,13 +151,19 @@ func runServiceChecks(ctx context.Context, ids ...string) []health.Result {
 	for _, id := range ids {
 		want[id] = true
 	}
+	var allChecks []health.Check
+	if healthAllChecks != nil {
+		allChecks = healthAllChecks()
+	} else {
+		allChecks = health.ChecksForComponents(health.ComponentSpec{CenterEnabled: true})
+	}
 	var checks []health.Check
-	for _, c := range healthAllChecks() {
+	for _, c := range allChecks {
 		if len(want) == 0 || want[c.ID()] {
 			checks = append(checks, c)
 		}
 	}
-	return health.RunAll(ctx, cfg, checks, health.ConcurrentIDs())
+	return health.RunAll(ctx, cfg, checks, health.ConcurrentIDsForComponents())
 }
 
 func cmdBackup(args []string, stdout, stderr io.Writer) int {
@@ -352,19 +377,23 @@ func formatSize(n int64) string {
 
 func cmdRestore(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
-		fmt.Fprintln(stdout, "usage: proxyctl restore <archive-path> [--dry-run] [--no-restart]")
+		fmt.Fprintln(stdout, "usage: proxyctl restore <archive-path> [--dry-run] [--no-restart] [--l1-fd N]")
 		return exitOK
 	}
 	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	dryRun := fs.Bool("dry-run", false, "show what would change without writing or locking")
 	noRestart := fs.Bool("no-restart", false, "restore files without restarting services")
+	l1FD := fs.Int("l1-fd", -1, "inherited L1 lock file descriptor (internal)")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
 	}
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+
 	rest := fs.Args()
 	if len(rest) == 0 {
-		fmt.Fprintln(stderr, "usage: proxyctl restore <archive-path> [--dry-run] [--no-restart]")
+		fmt.Fprintln(stderr, "usage: proxyctl restore <archive-path> [--dry-run] [--no-restart] [--l1-fd N]")
 		return exitUsage
 	}
 	archivePath := rest[0]
@@ -373,8 +402,19 @@ func cmdRestore(args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(rest[1:]); err != nil {
 		return exitUsage
 	}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
 	if fs.NArg() != 0 {
-		fmt.Fprintln(stderr, "usage: proxyctl restore <archive-path> [--dry-run] [--no-restart]")
+		fmt.Fprintln(stderr, "usage: proxyctl restore <archive-path> [--dry-run] [--no-restart] [--l1-fd N]")
+		return exitUsage
+	}
+
+	hasL1FD := set["l1-fd"]
+	if hasL1FD && *l1FD < 0 {
+		fmt.Fprintln(stderr, "error: --l1-fd must be a non-negative integer")
+		return exitUsage
+	}
+	if *dryRun && hasL1FD {
+		fmt.Fprintln(stderr, "error: --dry-run cannot be combined with --l1-fd")
 		return exitUsage
 	}
 
@@ -384,13 +424,14 @@ func cmdRestore(args []string, stdout, stderr io.Writer) int {
 	if *dryRun {
 		return runRestoreDryRun(ctx, env, archivePath, stdout, stderr)
 	}
-	return runRestoreTransaction(ctx, env, archivePath, *noRestart, stdout, stderr)
+	return runRestoreTransaction(ctx, env, archivePath, *noRestart, hasL1FD, *l1FD, stdout, stderr)
 }
 
 func runRestoreDryRun(ctx context.Context, env backupEnv, archivePath string, stdout, stderr io.Writer) int {
 	res, err := env.restore(ctx, archivePath, backup.RestoreOptions{
-		DryRun:   true,
-		DestRoot: env.destRoot,
+		DryRun:            true,
+		DestRoot:          env.destRoot,
+		RequirePureCenter: true,
 	})
 	if err != nil {
 		return reportRestoreError(err, stderr)
@@ -407,7 +448,50 @@ func runRestoreDryRun(ctx context.Context, env backupEnv, archivePath string, st
 	return exitOK
 }
 
-func runRestoreTransaction(ctx context.Context, env backupEnv, archivePath string, noRestart bool, stdout, stderr io.Writer) int {
+func runRestoreTransaction(ctx context.Context, env backupEnv, archivePath string, noRestart bool, hasL1FD bool, l1FD int, stdout, stderr io.Writer) int {
+	// Spec §4.1: independent restore acquires L1 -> L2 -> L3 (reverse release
+	// L3 -> L2 -> L1); internal --l1-fd handoff verifies and adopts the
+	// parent-held L1 fd (setting FD_CLOEXEC and releasing via close-only),
+	// then acquires L2 -> L3.
+	var l1Lease backup.LockLease
+	var err error
+	if hasL1FD {
+		adoptFn := env.adoptL1
+		if adoptFn == nil {
+			adoptFn = func(fd int, path string) (backup.LockLease, error) {
+				return filelock.AdoptInherited(fd, path)
+			}
+		}
+		l1Path := env.lockPaths.L1
+		if l1Path == "" {
+			l1Path = hostlock.ProdPaths().L1
+		}
+		l1Lease, err = adoptFn(l1FD, l1Path)
+		if err != nil {
+			fmt.Fprintln(stderr, "error: invalid inherited L1 lock fd:", err)
+			return exitFailure
+		}
+	} else {
+		newL1 := env.newL1Lock
+		if newL1 == nil {
+			newL1 = func() backup.Locker { return filelock.New(hostlock.ProdPaths().L1) }
+		}
+		l1Wait := env.l1MaxWait
+		if l1Wait <= 0 {
+			l1Wait = hostlock.DefaultMaxWait(hostlock.L1)
+		}
+		l1Lease, err = backup.AcquireWithRetry(ctx, newL1(), env.lockRetryInterval, l1Wait)
+		if err != nil {
+			fmt.Fprintln(stderr, "error: another operation is in progress:", err)
+			return exitFailure
+		}
+	}
+	defer func() {
+		if unlockErr := l1Lease.Unlock(); unlockErr != nil {
+			fmt.Fprintln(stderr, "warning: releasing the installer lock failed:", unlockErr)
+		}
+	}()
+
 	lease, err := backup.AcquireWithRetry(ctx, env.newLock(), env.lockRetryInterval, env.lockMaxWait)
 	if err != nil {
 		if errors.Is(err, backup.ErrLockBusy) {
@@ -425,13 +509,7 @@ func runRestoreTransaction(ctx context.Context, env backupEnv, archivePath strin
 		}
 	}()
 
-	// spec §11.5: independent restore takes L2 then L3 (this defer, being
-	// registered after the L2 unlock defer above, runs first: L3 releases
-	// before L2, matching spec §11.1's reverse release order). While L3 is
-	// held, the same reverse check as the default-nodes.conf write path
-	// (spec §11.2) applies: refuse if this host shows any trace of a
-	// Reality node instance or a leftover publish transaction, since
-	// restore can write install.json, the token, and nodes.conf.
+	// Acquire L3 then L4 after L2 (LIFO defers release L4 -> L3 -> L2 -> L1).
 	l3Lease, err := backup.AcquireWithRetry(ctx, env.newL3Lock(), env.lockRetryInterval, env.l3MaxWait)
 	if err != nil {
 		fmt.Fprintln(stderr, "error: another operation is in progress:", err)
@@ -443,17 +521,35 @@ func runRestoreTransaction(ctx context.Context, env backupEnv, archivePath strin
 		}
 	}()
 
-	if reason := legacyGuardReason(env.realityRoots, env.realityFS, env.publishTxnDir, env.publishTombGlob); reason != "" {
+	if env.newL4Lock != nil {
+		l4Wait := env.l4MaxWait
+		if l4Wait <= 0 {
+			l4Wait = hostlock.DefaultMaxWait(hostlock.L4)
+		}
+		l4Lease, l4Err := backup.AcquireWithRetry(ctx, env.newL4Lock(), env.lockRetryInterval, l4Wait)
+		if l4Err != nil {
+			fmt.Fprintln(stderr, "error: another operation is in progress:", l4Err)
+			return exitFailure
+		}
+		defer func() {
+			if unlockErr := l4Lease.Unlock(); unlockErr != nil {
+				fmt.Fprintln(stderr, "warning: releasing the hysteria2 lock failed:", unlockErr)
+			}
+		}()
+	}
+
+	if reason := restoreGuardReasonWithHy2(env.realityRoots, env.realityFS, env.hy2Roots, env.hy2FS, env.publishTxnDir, env.publishTombGlob); reason != "" {
 		fmt.Fprintln(stderr, "error:", reason)
 		return exitFailure
 	}
 
 	res, err := env.restore(ctx, archivePath, backup.RestoreOptions{
-		DestRoot:        env.destRoot,
-		SnapshotRoot:    env.snapshotRoot,
-		Lease:           lease,
-		CapturePreimage: true,
-		Now:             env.now,
+		DestRoot:          env.destRoot,
+		SnapshotRoot:      env.snapshotRoot,
+		Lease:             lease,
+		CapturePreimage:   true,
+		RequirePureCenter: true,
+		Now:               env.now,
 	})
 	for _, w := range res.Warnings {
 		fmt.Fprintln(stderr, "warning:", w)
@@ -657,7 +753,7 @@ func affectedServices(restored []string) []string {
 		}
 	}
 	var services []string
-	for _, svc := range []string{"sing-box", "caddy"} {
+	for _, svc := range []string{"caddy"} {
 		if hit[svc] {
 			services = append(services, svc)
 		}
@@ -711,7 +807,8 @@ func reportRestoreError(err error, stderr io.Writer) int {
 		errors.Is(err, backup.ErrArchiveContentMismatch),
 		errors.Is(err, backup.ErrArchiveFormat),
 		errors.Is(err, backup.ErrUnsupportedSchema),
-		errors.Is(err, backup.ErrUnsupportedSourceType):
+		errors.Is(err, backup.ErrUnsupportedSourceType),
+		errors.Is(err, backup.ErrInvalidPureCenterArchive):
 		return exitArchiveInvalid
 	default:
 		return exitFailure

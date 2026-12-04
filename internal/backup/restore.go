@@ -14,6 +14,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -32,6 +33,11 @@ var (
 	// JSON). It is distinct from ErrArchiveContentMismatch, which covers a
 	// well-formed archive holding the wrong entries.
 	ErrArchiveFormat = errors.New("backup: archive is not a valid package")
+	// ErrInvalidPureCenterArchive reports that an archive fails pure
+	// subscription-center pre-restore checks (spec §4.2): contains legacy
+	// etc/sing-box/config.json, lacks install.json with mode=="center", or
+	// lacks Caddyfile with /.well-known/proxyctl-health.
+	ErrInvalidPureCenterArchive = errors.New("backup: archive is not a valid pure subscription-center backup")
 )
 
 // Stable restore failure reasons, reported per path in FailureReasons.
@@ -324,8 +330,152 @@ type RestoreOptions struct {
 	CapturePreimage   bool
 	LockRetryInterval time.Duration
 	LockMaxWait       time.Duration
+	// RequirePureCenter enforces spec §4.2's pure subscription-center archive
+	// rules before any lock is taken or any byte is written.
+	RequirePureCenter bool
 	// Now injects the clock used for snapshot naming and stale pruning.
 	Now func() time.Time
+}
+
+func validatePureCenterArchive(m Manifest, contents map[string][]byte) error {
+	for _, f := range m.Files {
+		if f.Path == "etc/sing-box/config.json" {
+			return fmt.Errorf("%w: contains legacy etc/sing-box/config.json", ErrInvalidPureCenterArchive)
+		}
+	}
+	if _, hasLegacy := contents["etc/sing-box/config.json"]; hasLegacy {
+		return fmt.Errorf("%w: contains legacy etc/sing-box/config.json", ErrInvalidPureCenterArchive)
+	}
+
+	installData, ok := contents["etc/singbox-sub-manager/install.json"]
+	if !ok {
+		return fmt.Errorf("%w: missing etc/singbox-sub-manager/install.json", ErrInvalidPureCenterArchive)
+	}
+	var st struct {
+		Mode string `json:"mode"`
+	}
+	if err := json.Unmarshal(installData, &st); err != nil {
+		return fmt.Errorf("%w: invalid etc/singbox-sub-manager/install.json: %v", ErrInvalidPureCenterArchive, err)
+	}
+	if st.Mode != "center" {
+		return fmt.Errorf("%w: install.json mode is %q, want \"center\"", ErrInvalidPureCenterArchive, st.Mode)
+	}
+
+	caddyData, ok := contents["etc/caddy/Caddyfile"]
+	if !ok {
+		return fmt.Errorf("%w: missing etc/caddy/Caddyfile", ErrInvalidPureCenterArchive)
+	}
+	if !caddyfileHasHealthRoute(string(caddyData)) {
+		return fmt.Errorf("%w: etc/caddy/Caddyfile missing /.well-known/proxyctl-health route", ErrInvalidPureCenterArchive)
+	}
+	return nil
+}
+
+// caddyfileLexLines lexes a complete Caddyfile into logical token lines while
+// preserving double-quoted ("...") and backtick (`...`) string state across
+// newlines and stripping unquoted # comments.
+func caddyfileLexLines(content string) [][]string {
+	var lines [][]string
+	var line []string
+	var cur strings.Builder
+	var quote byte // 0, '"', or '`'
+	inToken := false
+	inComment := false
+
+	flushToken := func() {
+		if inToken {
+			line = append(line, cur.String())
+			cur.Reset()
+			inToken = false
+		}
+	}
+	flushLine := func() {
+		flushToken()
+		if len(line) > 0 {
+			lines = append(lines, line)
+			line = nil
+		}
+	}
+
+	for i := 0; i < len(content); i++ {
+		ch := content[i]
+		if inComment {
+			if ch == '\n' {
+				inComment = false
+				flushLine()
+			}
+			continue
+		}
+		if quote != 0 {
+			if quote == '"' && ch == '\\' && i+1 < len(content) {
+				i++
+				cur.WriteByte(content[i])
+				continue
+			}
+			if ch == quote {
+				quote = 0
+				flushToken()
+				continue
+			}
+			cur.WriteByte(ch)
+			continue
+		}
+		switch ch {
+		case '#':
+			flushToken()
+			inComment = true
+		case '"', '`':
+			if !inToken {
+				quote = ch
+				inToken = true
+			} else {
+				cur.WriteByte(ch)
+			}
+		case '\n':
+			flushLine()
+		case ' ', '\t', '\r':
+			flushToken()
+		default:
+			cur.WriteByte(ch)
+			inToken = true
+		}
+	}
+	flushLine()
+	return lines
+}
+
+// caddyfileHasHealthRoute lexes a Caddyfile (preserving multi-line quoted
+// strings and stripping unquoted # comments) and returns true only when an
+// actual route or path matcher directive matches /.well-known/proxyctl-health.
+func caddyfileHasHealthRoute(content string) bool {
+	const healthPath = "/.well-known/proxyctl-health"
+	for _, tokens := range caddyfileLexLines(content) {
+		if len(tokens) < 2 {
+			continue
+		}
+		dir := tokens[0]
+		switch dir {
+		case "handle", "handle_path", "route", "respond", "redir", "reverse_proxy", "file_server":
+			if tokens[1] == healthPath {
+				return true
+			}
+		case "path":
+			for _, arg := range tokens[1:] {
+				if arg == healthPath {
+					return true
+				}
+			}
+		default:
+			if strings.HasPrefix(dir, "@") && len(tokens) >= 3 && tokens[1] == "path" {
+				for _, arg := range tokens[2:] {
+					if arg == healthPath {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 // ReadManifest returns only the archive's manifest, without rehashing the
@@ -387,6 +537,11 @@ func Restore(ctx context.Context, archivePath string, opts RestoreOptions) (res 
 	m, contents, err := readArchive(ctx, archivePath)
 	if err != nil {
 		return res, err
+	}
+	if opts.RequirePureCenter {
+		if err := validatePureCenterArchive(m, contents); err != nil {
+			return res, err
+		}
 	}
 
 	if opts.DryRun {

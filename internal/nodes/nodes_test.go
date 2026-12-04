@@ -362,3 +362,70 @@ func TestLoadSectionedMissingPortReportsPort(t *testing.T) {
 		t.Fatalf("Load = %v, want an error mentioning missing PORT", err)
 	}
 }
+
+func TestLoad_SchemaV2EmptyIsSectioned(t *testing.T) {
+	cases := []struct {
+		name       string
+		content    string
+		wantFormat Format
+		wantNodes  int
+	}{
+		{
+			name:       "bare schema-version 2 header",
+			content:    "# schema-version: 2\n",
+			wantFormat: FormatSectioned,
+			wantNodes:  0,
+		},
+		{
+			name:       "schema-version 2 with extra comments and blank lines",
+			content:    "\n# managed by installer\n  #   schema-version:   2  \n\n# no nodes yet\n",
+			wantFormat: FormatSectioned,
+			wantNodes:  0,
+		},
+		{
+			name:       "empty file stays FormatEmpty",
+			content:    "",
+			wantFormat: FormatEmpty,
+			wantNodes:  0,
+		},
+		{
+			name:       "schema-version 1 header without nodes stays FormatEmpty",
+			content:    "# schema-version: 1\n",
+			wantFormat: FormatEmpty,
+			wantNodes:  0,
+		},
+		{
+			name:       "schema-version 20 header without nodes stays FormatEmpty",
+			content:    "# schema-version: 20\n",
+			wantFormat: FormatEmpty,
+			wantNodes:  0,
+		},
+		{
+			name:       "legacy line wins even after schema-version 2 comment",
+			content:    "# schema-version: 2\nUS|1.2.3.4|443|pw|obfs|sni.example.com\n",
+			wantFormat: FormatLegacy,
+			wantNodes:  1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := writeTemp(t, tc.content)
+			ns, format, err := Load(p)
+			if err != nil {
+				t.Fatalf("Load unexpected err: %v", err)
+			}
+			if format != tc.wantFormat {
+				t.Errorf("format = %v, want %v", format, tc.wantFormat)
+			}
+			if len(ns) != tc.wantNodes {
+				t.Errorf("len(nodes) = %d, want %d", len(ns), tc.wantNodes)
+			}
+			if tc.wantNodes == 0 {
+				if _, err := ParseFile(p); err == nil {
+					t.Errorf("ParseFile on 0-node file should still return error")
+				}
+			}
+		})
+	}
+}

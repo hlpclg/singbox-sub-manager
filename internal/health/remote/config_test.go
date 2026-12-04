@@ -51,6 +51,10 @@ func TestGenerateConfig(t *testing.T) {
 	if outbound["type"] != "hysteria2" || outbound["server"] != "1.2.3.4" {
 		t.Errorf("outbound mismatch: %v", outbound)
 	}
+	tlsCfg, _ := outbound["tls"].(map[string]interface{})
+	if tlsCfg["enabled"] != true || tlsCfg["insecure"] != true || tlsCfg["server_name"] != "sni.com" {
+		t.Errorf("hysteria2 tls mismatch (must set insecure:true for self-signed cert): %v", tlsCfg)
+	}
 }
 
 func TestGenerateConfigVlessReality(t *testing.T) {

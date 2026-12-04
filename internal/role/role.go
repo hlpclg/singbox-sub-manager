@@ -8,10 +8,22 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
-
-	"github.com/hlpclg/singbox-sub-manager/internal/health"
 )
+
+const (
+	defaultInstallJSON = "/etc/singbox-sub-manager/install.json"
+	defaultTokenFile   = "/var/lib/singbox-sub-manager/token"
+	defaultNodesConf   = "/etc/singbox-sub-manager/nodes.conf"
+)
+
+var tokenRegex = regexp.MustCompile(`^[A-Za-z0-9_-]{16,128}$`)
+
+// ValidToken reports whether token matches the subscription token format.
+func ValidToken(token string) bool {
+	return tokenRegex.MatchString(token)
+}
 
 // Status is the three-valued result of subscription-center detection.
 type Status int
@@ -38,12 +50,11 @@ type Paths struct {
 
 // ProdPaths returns the fixed production paths from spec §4.2.
 func ProdPaths() Paths {
-	defs := health.ProdDefaults()
 	return Paths{
-		InstallJSON:      defs.InstallJSON,
-		DefaultTokenFile: defs.TokenFile,
+		InstallJSON:      defaultInstallJSON,
+		DefaultTokenFile: defaultTokenFile,
 		// Fixed by spec; must match cmd/proxyctl's defaultNodesPath.
-		DefaultNodesConf: "/etc/singbox-sub-manager/nodes.conf",
+		DefaultNodesConf: defaultNodesConf,
 	}
 }
 
@@ -59,8 +70,8 @@ func OSFS() FS {
 	return FS{ReadFile: os.ReadFile, Stat: os.Stat}
 }
 
-// installState mirrors health's install.json schema (kept independent so
-// this package's only dependency on health is ValidToken and ProdDefaults).
+// installState mirrors the install.json fields needed for subscription-center
+// role detection without importing internal/health.
 type installState struct {
 	Domain           string `json:"domain"`
 	SubscriptionRoot string `json:"subscription_root"`
@@ -84,7 +95,7 @@ func notExist(fsys FS, path string) bool {
 //
 //   - "是": install.json parses; domain non-empty; subscription_root is an
 //     absolute path to an existing directory; token_file is readable and,
-//     trimmed, passes health.ValidToken; the default nodes.conf exists and
+//     trimmed, passes ValidToken; the default nodes.conf exists and
 //     is a regular file.
 //   - "否": install.json, the default token file, and the default
 //     nodes.conf all do not exist.
@@ -116,7 +127,7 @@ func DetectSubscriptionCenter(fsys FS, paths Paths) Result {
 				reasons = append(reasons, "token_file is empty")
 			} else if tokenData, tokErr := fsys.ReadFile(st.TokenFile); tokErr != nil {
 				reasons = append(reasons, "token_file is unreadable")
-			} else if !health.ValidToken(strings.TrimSpace(string(tokenData))) {
+			} else if !ValidToken(strings.TrimSpace(string(tokenData))) {
 				reasons = append(reasons, "token_file content is not a valid token")
 			}
 		}

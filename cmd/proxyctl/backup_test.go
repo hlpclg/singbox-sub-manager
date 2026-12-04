@@ -1,13 +1,19 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"testing"
@@ -48,6 +54,7 @@ func (l *countingLocker) Unlock() error {
 // harness wires a backupEnv of stubs and records what the command did.
 type harness struct {
 	env    backupEnv
+	l1lock *countingLocker
 	lock   *countingLocker
 	l3lock *countingLocker
 
@@ -75,7 +82,7 @@ type harness struct {
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
-	h := &harness{lock: &countingLocker{}, l3lock: &countingLocker{}}
+	h := &harness{l1lock: &countingLocker{}, lock: &countingLocker{}, l3lock: &countingLocker{}}
 	h.preimage = &backup.RollbackSnapshot{TransactionID: "tx", Dir: filepath.Join(t.TempDir(), "tx")}
 	h.restoreResult = backup.Result{
 		Restored:       []string{"etc/caddy/Caddyfile"},
@@ -111,6 +118,7 @@ func newHarness(t *testing.T) *harness {
 			h.cleanupCalls++
 			return h.cleanupErr
 		},
+		newL1Lock: func() backup.Locker { return h.l1lock },
 		newLock:   func() backup.Locker { return h.lock },
 		newL3Lock: func() backup.Locker { return h.l3lock },
 		restart: func(ctx context.Context, svc string) error {
@@ -397,15 +405,15 @@ func TestBackupListCmd_UsesReadManifestAndSkipsForeignFiles(t *testing.T) {
 
 func TestRestoreCmd_RestartRecheckSuccess(t *testing.T) {
 	h := newHarness(t)
-	h.restoreResult.Restored = []string{"etc/caddy/Caddyfile", "etc/sing-box/config.json"}
+	h.restoreResult.Restored = []string{"etc/caddy/Caddyfile", "etc/singbox-sub-manager/install.json"}
 	h.install(t)
 
 	code, stdout, stderr := runCmd(t, "restore", "/tmp/archive.tar.gz")
 	if code != exitOK {
 		t.Fatalf("exit = %d, stderr = %s", code, stderr)
 	}
-	want := []string{"sing-box", "caddy"}
-	if len(h.restarted) != 2 || h.restarted[0] != want[0] || h.restarted[1] != want[1] {
+	want := []string{"caddy"}
+	if len(h.restarted) != 1 || h.restarted[0] != want[0] {
 		t.Errorf("restarted = %v, want %v", h.restarted, want)
 	}
 	if h.recheckCalls != 1 {
@@ -933,8 +941,8 @@ func makeSourceTree(t *testing.T) string {
 		body string
 		mode fs.FileMode
 	}{
-		{"etc/caddy/Caddyfile", "archived caddy\n", 0640},
-		{"etc/sing-box/config.json", `{"log":{"level":"info"}}`, 0600},
+		{"etc/caddy/Caddyfile", "sub.example.com {\n  handle /.well-known/proxyctl-health {\n    respond \"ok\" 200\n  }\n}\n", 0640},
+		{"etc/singbox-sub-manager/install.json", `{"mode":"center","domain":"sub.example.com","caddy_config":"/etc/caddy/Caddyfile","subscription_root":"/var/www/proxy-sub","token_file":"/var/lib/singbox-sub-manager/token"}` + "\n", 0644},
 		{"var/lib/singbox-sub-manager/token", "archived token\n", 0600},
 	}
 	for _, f := range files {
@@ -1021,7 +1029,7 @@ func TestRestoreCmd_RollbackRestoresBytesModesAndDeletesCreated(t *testing.T) {
 	if st.Uid != wantUID || st.Gid != wantGID {
 		t.Errorf("Caddyfile ownership = %d:%d, want %d:%d", st.Uid, st.Gid, wantUID, wantGID)
 	}
-	for _, rel := range []string{"etc/sing-box/config.json", "var/lib/singbox-sub-manager/token"} {
+	for _, rel := range []string{"etc/singbox-sub-manager/install.json", "var/lib/singbox-sub-manager/token"} {
 		if _, err := os.Stat(filepath.Join(dest, filepath.FromSlash(rel))); !os.IsNotExist(err) {
 			t.Errorf("%s was created by the restore and survived the rollback: %v", rel, err)
 		}
@@ -1043,7 +1051,7 @@ func TestRestoreCmd_LiveSuccessWritesArchiveContent(t *testing.T) {
 	if code != exitOK {
 		t.Fatalf("exit = %d, stderr = %s", code, stderr)
 	}
-	for _, rel := range []string{"etc/caddy/Caddyfile", "etc/sing-box/config.json", "var/lib/singbox-sub-manager/token"} {
+	for _, rel := range []string{"etc/caddy/Caddyfile", "etc/singbox-sub-manager/install.json", "var/lib/singbox-sub-manager/token"} {
 		want, err := os.ReadFile(filepath.Join(source, filepath.FromSlash(rel)))
 		if err != nil {
 			t.Fatalf("read source: %v", err)
@@ -1294,13 +1302,13 @@ func TestRestoreCmd_MissingRecheckResultRollsBack(t *testing.T) {
 
 func TestRestoreCmd_RechecksExactlyTheMonitorTriggers(t *testing.T) {
 	h := newHarness(t)
-	h.restoreResult.Restored = []string{"etc/caddy/Caddyfile", "etc/sing-box/config.json"}
+	h.restoreResult.Restored = []string{"etc/caddy/Caddyfile", "etc/singbox-sub-manager/install.json"}
 	h.install(t)
 
 	if code, _, stderr := runCmd(t, "restore", "/a.tar.gz"); code != exitOK {
 		t.Fatalf("exit = %d, stderr = %s", code, stderr)
 	}
-	want := append(monitor.ServiceTriggers("sing-box"), monitor.ServiceTriggers("caddy")...)
+	want := monitor.ServiceTriggers("caddy")
 	if len(h.recheckIDs) != 1 {
 		t.Fatalf("recheck ran %d times, want 1", len(h.recheckIDs))
 	}
@@ -1311,6 +1319,315 @@ func TestRestoreCmd_RechecksExactlyTheMonitorTriggers(t *testing.T) {
 	for i := range want {
 		if got[i] != want[i] {
 			t.Fatalf("recheck ids = %v, want %v", got, want)
+		}
+	}
+}
+
+func TestCmdRestore_PureCenterArchiveValidation(t *testing.T) {
+	buildCustomArchive := func(t *testing.T, files map[string]string) string {
+		t.Helper()
+		src := t.TempDir()
+		for rel, body := range files {
+			p := filepath.Join(src, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return makeArchive(t, src)
+	}
+
+	buildRawArchiveWithManifest := func(t *testing.T, files map[string]string) string {
+		t.Helper()
+		archPath := filepath.Join(t.TempDir(), "backup-20261203T000000Z.tar.gz")
+		f, err := os.Create(archPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gz := gzip.NewWriter(f)
+		tw := tar.NewWriter(gz)
+
+		keys := make([]string, 0, len(files))
+		for k := range files {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+
+		var entries []backup.FileEntry
+		for _, rel := range keys {
+			body := []byte(files[rel])
+			sum := sha256.Sum256(body)
+			entries = append(entries, backup.FileEntry{
+				Path:   rel,
+				Mode:   0600,
+				UID:    uint32(os.Getuid()),
+				GID:    uint32(os.Getgid()),
+				SHA256: hex.EncodeToString(sum[:]),
+			})
+		}
+		manBytes, err := json.Marshal(backup.Manifest{
+			SchemaVersion:   backup.SchemaVersion,
+			ProxyctlVersion: "v0.11.0",
+			CreatedAt:       testClock,
+			Files:           entries,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeEntry := func(name string, data []byte) {
+			if err := tw.WriteHeader(&tar.Header{
+				Name:     name,
+				Mode:     0600,
+				Size:     int64(len(data)),
+				Typeflag: tar.TypeReg,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tw.Write(data); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeEntry("manifest.json", manBytes)
+		for _, rel := range keys {
+			writeEntry(rel, []byte(files[rel]))
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return archPath
+	}
+
+	validInstall := `{"mode":"center","domain":"sub.example.com","caddy_config":"/etc/caddy/Caddyfile","subscription_root":"/var/www/proxy-sub","token_file":"/var/lib/singbox-sub-manager/token"}`
+	validCaddy := "sub.example.com {\n  handle /.well-known/proxyctl-health {\n    respond \"ok\" 200\n  }\n}\n"
+
+	cases := []struct {
+		name        string
+		wantErrText string
+		archive     func(t *testing.T) string
+	}{
+		{
+			name:        "single-factor legacy etc/sing-box/config.json with otherwise valid pure-center files",
+			wantErrText: "etc/sing-box/config.json",
+			archive: func(t *testing.T) string {
+				return buildRawArchiveWithManifest(t, map[string]string{
+					"etc/singbox-sub-manager/install.json": validInstall,
+					"etc/caddy/Caddyfile":                  validCaddy,
+					"etc/sing-box/config.json":             `{"log":{"level":"info"}}`,
+				})
+			},
+		},
+		{
+			name:        "legacy v0.7.0 archive with etc/sing-box/config.json",
+			wantErrText: "etc/sing-box/config.json",
+			archive: func(t *testing.T) string {
+				return filepath.Join("..", "..", "internal", "backup", "testdata", "v0.7.0-backup.tar.gz")
+			},
+		},
+		{
+			name:        "missing install.json",
+			wantErrText: "install.json",
+			archive: func(t *testing.T) string {
+				return buildCustomArchive(t, map[string]string{
+					"etc/caddy/Caddyfile": validCaddy,
+				})
+			},
+		},
+		{
+			name:        "install.json missing mode=center",
+			wantErrText: "mode",
+			archive: func(t *testing.T) string {
+				return buildCustomArchive(t, map[string]string{
+					"etc/singbox-sub-manager/install.json": `{"domain":"sub.example.com"}`,
+					"etc/caddy/Caddyfile":                  validCaddy,
+				})
+			},
+		},
+		{
+			name:        "install.json invalid JSON",
+			wantErrText: "install.json",
+			archive: func(t *testing.T) string {
+				return buildCustomArchive(t, map[string]string{
+					"etc/singbox-sub-manager/install.json": `{not-json`,
+					"etc/caddy/Caddyfile":                  validCaddy,
+				})
+			},
+		},
+		{
+			name:        "missing Caddyfile",
+			wantErrText: "Caddyfile",
+			archive: func(t *testing.T) string {
+				return buildCustomArchive(t, map[string]string{
+					"etc/singbox-sub-manager/install.json": validInstall,
+				})
+			},
+		},
+		{
+			name:        "Caddyfile missing health route",
+			wantErrText: "/.well-known/proxyctl-health",
+			archive: func(t *testing.T) string {
+				return buildCustomArchive(t, map[string]string{
+					"etc/singbox-sub-manager/install.json": validInstall,
+					"etc/caddy/Caddyfile":                  "sub.example.com {\n  file_server\n}\n",
+				})
+			},
+		},
+		{
+			name:        "Caddyfile health route only in comment",
+			wantErrText: "/.well-known/proxyctl-health",
+			archive: func(t *testing.T) string {
+				return buildCustomArchive(t, map[string]string{
+					"etc/singbox-sub-manager/install.json": validInstall,
+					"etc/caddy/Caddyfile":                  "sub.example.com {\n  # handle /.well-known/proxyctl-health\n  file_server\n}\n",
+				})
+			},
+		},
+		{
+			name:        "Caddyfile non-route header directive with health path",
+			wantErrText: "/.well-known/proxyctl-health",
+			archive: func(t *testing.T) string {
+				return buildCustomArchive(t, map[string]string{
+					"etc/singbox-sub-manager/install.json": validInstall,
+					"etc/caddy/Caddyfile":                  "sub.example.com {\n  header X-Example /.well-known/proxyctl-health\n  file_server\n}\n",
+				})
+			},
+		},
+		{
+			name:        "Caddyfile multi-line quoted response body faking handle route",
+			wantErrText: "/.well-known/proxyctl-health",
+			archive: func(t *testing.T) string {
+				return buildCustomArchive(t, map[string]string{
+					"etc/singbox-sub-manager/install.json": validInstall,
+					"etc/caddy/Caddyfile":                  "sub.example.com {\n  respond /elsewhere \"line1\nhandle /.well-known/proxyctl-health {\n\" 200\n  file_server\n}\n",
+				})
+			},
+		},
+		{
+			name:        "Caddyfile mid-token backtick before backtick multiline fake route",
+			wantErrText: "/.well-known/proxyctl-health",
+			archive: func(t *testing.T) string {
+				return buildCustomArchive(t, map[string]string{
+					"etc/singbox-sub-manager/install.json": validInstall,
+					"etc/caddy/Caddyfile":                  "sub.example.com {\n  respond /elsewhere bare`word `\nhandle /.well-known/proxyctl-health {\n` 200\n  file_server\n}\n",
+				})
+			},
+		},
+		{
+			name:        "Caddyfile adjacent closed quote and backtick multiline fake route",
+			wantErrText: "/.well-known/proxyctl-health",
+			archive: func(t *testing.T) string {
+				return buildCustomArchive(t, map[string]string{
+					"etc/singbox-sub-manager/install.json": validInstall,
+					"etc/caddy/Caddyfile":                  "sub.example.com {\n  header X-Test \"foo\"`\nhandle /.well-known/proxyctl-health {\n`\n  respond \"site\"\n}\n",
+				})
+			},
+		},
+	}
+
+	t.Run("Caddyfile quoted respond and multi-path named matcher accepted", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			caddy string
+		}{
+			{
+				name:  "quoted respond",
+				caddy: "sub.example.com {\n  respond \"/.well-known/proxyctl-health\" \"ok\" 200\n  file_server\n}\n",
+			},
+			{
+				name:  "multi-path named matcher",
+				caddy: "sub.example.com {\n  @health path /ready /.well-known/proxyctl-health\n  respond @health \"ok\" 200\n  file_server\n}\n",
+			},
+			{
+				name:  "mid-token backtick before real health route",
+				caddy: "sub.example.com {\n  respond /elsewhere bare`word 200\n  handle /.well-known/proxyctl-health {\n    respond \"ok\" 200\n  }\n}\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h := newHarness(t)
+				h.env.restore = backup.Restore
+				h.install(t)
+				arch := buildCustomArchive(t, map[string]string{
+					"etc/singbox-sub-manager/install.json": validInstall,
+					"etc/caddy/Caddyfile":                  tc.caddy,
+				})
+				code, _, stderr := runCmd(t, "restore", "--dry-run", arch)
+				if code != exitOK {
+					t.Fatalf("%s: exit = %d, want 0 (stderr=%s)", tc.name, code, stderr)
+				}
+			})
+		}
+	})
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			arch := tc.archive(t)
+			for _, dryRun := range []bool{true, false} {
+				dest := t.TempDir()
+				h := liveEnv(t, dest)
+				h.install(t)
+
+				args := []string{"restore", arch}
+				if dryRun {
+					args = append(args, "--dry-run")
+				}
+				code, _, stderr := runCmd(t, args...)
+				if code != exitArchiveInvalid {
+					t.Errorf("dryRun=%v: exit = %d, want %d (stderr=%s)", dryRun, code, exitArchiveInvalid, stderr)
+				}
+				if tc.wantErrText != "" && !strings.Contains(stderr, tc.wantErrText) {
+					t.Errorf("dryRun=%v: stderr = %q, want substring %q", dryRun, stderr, tc.wantErrText)
+				}
+				if entries, _ := os.ReadDir(dest); len(entries) != 0 {
+					t.Errorf("dryRun=%v: dest dir modified on rejected archive: %v", dryRun, entries)
+				}
+				if _, err := os.Stat(h.env.snapshotRoot); err == nil {
+					if entries, _ := os.ReadDir(h.env.snapshotRoot); len(entries) != 0 {
+						t.Errorf("dryRun=%v: snapshotRoot modified on rejected archive: %v", dryRun, entries)
+					}
+				}
+				if len(h.restarted) != 0 {
+					t.Errorf("dryRun=%v: must not restart services on rejected archive: %v", dryRun, h.restarted)
+				}
+			}
+		})
+	}
+}
+
+func TestRunServiceChecks_DefaultNilHealthAllChecks(t *testing.T) {
+	oldChecks := healthAllChecks
+	oldResolve := healthResolveConfig
+	defer func() {
+		healthAllChecks = oldChecks
+		healthResolveConfig = oldResolve
+	}()
+
+	healthAllChecks = nil
+	healthResolveConfig = func(domain string, _ func(string) ([]byte, error)) health.Config {
+		return health.Config{
+			Timeouts: health.DefaultTimeouts(),
+			Runner:   fakeHealthRunner{},
+		}
+	}
+
+	want := monitor.ServiceTriggers("caddy")
+	results := runServiceChecks(context.Background(), want...)
+	if len(results) != len(want) {
+		t.Fatalf("len(results) = %d, want %d (%+v)", len(results), len(want), results)
+	}
+	gotIDs := make(map[string]bool, len(results))
+	for _, r := range results {
+		gotIDs[r.ID] = true
+	}
+	for _, id := range want {
+		if !gotIDs[id] {
+			t.Errorf("missing expected caddy trigger check %q in %+v", id, results)
 		}
 	}
 }

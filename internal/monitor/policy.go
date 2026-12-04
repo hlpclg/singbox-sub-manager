@@ -7,6 +7,8 @@ import (
 var (
 	singboxTriggers = []string{"service.singbox", "port.udp443"}
 	caddyTriggers   = []string{"service.caddy", "port.tcp443", "port.tcp80"}
+	realityTriggers = []string{"service.reality", "port.reality"}
+	hy2Triggers     = []string{"service.hy2", "port.hy2"}
 )
 
 // ServiceTriggers returns the health check IDs that must pass for svc to count
@@ -18,18 +20,26 @@ func ServiceTriggers(svc string) []string {
 		return append([]string(nil), singboxTriggers...)
 	case "caddy":
 		return append([]string(nil), caddyTriggers...)
+	case "proxyctl-reality":
+		return append([]string(nil), realityTriggers...)
+	case "proxyctl-hy2":
+		return append([]string(nil), hy2Triggers...)
 	default:
 		return nil
 	}
 }
 
 func Decide(state State, checks map[string]string, now time.Time, paused bool) (State, map[string]string) {
+	return DecideForServices(state, []string{"sing-box", "caddy"}, checks, now, paused)
+}
+
+func DecideForServices(state State, services []string, checks map[string]string, now time.Time, paused bool) (State, map[string]string) {
 	actions := make(map[string]string)
+	if state.Services == nil {
+		state.Services = make(map[string]*ServiceState)
+	}
 
 	processService := func(svc string, triggers []string) {
-		if state.Services == nil {
-			state.Services = make(map[string]*ServiceState)
-		}
 		if state.Services[svc] == nil {
 			state.Services[svc] = &ServiceState{}
 		}
@@ -92,8 +102,13 @@ func Decide(state State, checks map[string]string, now time.Time, paused bool) (
 		}
 	}
 
-	processService("sing-box", singboxTriggers)
-	processService("caddy", caddyTriggers)
+	for _, svc := range services {
+		triggers := ServiceTriggers(svc)
+		if len(triggers) == 0 {
+			continue
+		}
+		processService(svc, triggers)
+	}
 
 	return state, actions
 }

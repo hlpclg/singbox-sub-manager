@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"strings"
@@ -84,7 +85,14 @@ func (c udp443CheckImpl) Run(ctx context.Context, cfg Config) Result {
 // Only the local-address column (column index 1) is inspected. Values like
 // "101BB" or "01B" are rejected because they are not exactly 4 hex digits.
 func parseUDPPort443(content string) bool {
-	const target = "01BB" // 443 decimal
+	return parseUDPPort(content, 443)
+}
+
+func parseUDPPort(content string, port int) bool {
+	if port < 1 || port > 65535 {
+		return false
+	}
+	target := fmt.Sprintf("%04X", port)
 	scanner := bufio.NewScanner(strings.NewReader(content))
 	for scanner.Scan() {
 		line := scanner.Text()

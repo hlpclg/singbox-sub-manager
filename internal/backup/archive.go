@@ -30,7 +30,6 @@ var (
 		"etc/singbox-sub-manager",
 	}
 	explicitFiles = []string{
-		"etc/sing-box/config.json",
 		"etc/caddy/Caddyfile",
 		"var/lib/singbox-sub-manager/token",
 		"var/lib/singbox-sub-manager/monitor-state.json",

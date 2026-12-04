@@ -8,13 +8,19 @@ import (
 )
 
 var runCheckNode = CheckNode
+var runCheckNodeWithBinary = CheckNodeWithBinary
 
 type NodeCheck struct {
-	node nodes.Node
+	node       nodes.Node
+	singboxBin string
 }
 
 func NewNodeCheck(n nodes.Node) *NodeCheck {
 	return &NodeCheck{node: n}
+}
+
+func NewNodeCheckWithBinary(n nodes.Node, singboxBin string) *NodeCheck {
+	return &NodeCheck{node: n, singboxBin: singboxBin}
 }
 
 func (c *NodeCheck) ID() string {
@@ -28,7 +34,12 @@ func (c *NodeCheck) Name() string {
 func (c *NodeCheck) Run(ctx context.Context, cfg health.Config) health.Result {
 	nodeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	err := runCheckNode(nodeCtx, c.node)
+	var err error
+	if c.singboxBin == "" {
+		err = runCheckNode(nodeCtx, c.node)
+	} else {
+		err = runCheckNodeWithBinary(nodeCtx, c.node, c.singboxBin)
+	}
 	if err != nil {
 		return health.Result{
 			Status:  health.StatusFail,

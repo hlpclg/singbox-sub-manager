@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/hlpclg/singbox-sub-manager/internal/hostlock"
+	"github.com/hlpclg/singbox-sub-manager/internal/hy2node"
 	"github.com/hlpclg/singbox-sub-manager/internal/realitynode"
 	"github.com/hlpclg/singbox-sub-manager/internal/role"
 	"github.com/hlpclg/singbox-sub-manager/internal/transaction"
@@ -248,6 +249,35 @@ func installFakeRuntime(t *testing.T, o fakeRuntimeOpts) *callLog {
 					Downloader: downloaderFunc(func() { log.add("download") }),
 				}
 			},
+			newHy2Env: func() *hy2node.Env {
+				log.add("newHy2Env")
+				return &hy2node.Env{
+					Roots: hy2node.Roots{
+						SystemdUnit:   filepath.Join(base, "systemd", "proxyctl-hy2.service"),
+						ConfigDir:     filepath.Join(base, "etc", "proxyctl-hy2"),
+						Config:        filepath.Join(base, "etc", "proxyctl-hy2", "config.json"),
+						CertDir:       filepath.Join(base, "etc", "proxyctl-hy2", "certs"),
+						Cert:          filepath.Join(base, "etc", "proxyctl-hy2", "certs", "server.crt"),
+						Key:           filepath.Join(base, "etc", "proxyctl-hy2", "certs", "server.key"),
+						StateDir:      filepath.Join(base, "var", "proxyctl-hy2"),
+						Secrets:       filepath.Join(base, "var", "proxyctl-hy2", "secrets.json"),
+						Instance:      filepath.Join(base, "var", "proxyctl-hy2", "instance.json"),
+						Manifest:      filepath.Join(base, "var", "proxyctl-hy2", "manifest.json"),
+						BinDir:        filepath.Join(base, "usr", "proxyctl-hy2"),
+						TxnDir:        filepath.Join(base, "var", "proxyctl-hy2-txn"),
+						TombstoneGlob: filepath.Join(base, "var", ".proxyctl-hy2-txn.tomb-*"),
+					},
+					FS:                  hy2node.OSStateFS(),
+					GOARCH:              "amd64",
+					LegacySingboxConfig: filepath.Join(base, "legacy-singbox.json"),
+					LegacySingboxUnit:   filepath.Join(base, "legacy-singbox.service"),
+					PickSelfcheckPort:   func(int) (int, error) { return 21234, nil },
+					DownloadSingbox: func(context.Context, string, string, string) ([]byte, error) {
+						log.add("hy2-download")
+						return nil, errors.New("fake hy2 download stop")
+					},
+				}
+			},
 			newContext: func() (context.Context, context.CancelFunc) {
 				if o.ctx != nil {
 					return o.ctx, o.cancel
@@ -370,27 +400,35 @@ func TestNodeServiceInstallOrdering(t *testing.T) {
 		}
 	})
 
-	t.Run("role is rechecked under the lock and gates the transaction", func(t *testing.T) {
-		log := installFakeRuntime(t, fakeRuntimeOpts{roles: []role.Status{role.StatusNo, role.StatusYes}})
-		var out, errb bytes.Buffer
-		if code := run(goodInstallArgs(), &out, &errb); code != 1 {
-			t.Fatalf("exit = %d, want 1", code)
-		}
-		ev := log.list()
-		lockIdx, roleAfter := -1, false
-		for i, e := range ev {
-			if strings.HasPrefix(e, "lock:") {
-				lockIdx = i
-			}
-			if e == "role" && lockIdx >= 0 && i > lockIdx {
-				roleAfter = true
-			}
-			if e == "download" {
-				t.Fatalf("the transaction started although the rechecked role is 'yes': %v", ev)
-			}
-		}
-		if !roleAfter {
-			t.Fatalf("role must be rechecked after the lock, events = %v", ev)
+	t.Run("role is rechecked under the lock and gates the transaction on port 80/443", func(t *testing.T) {
+		for _, port := range []string{"80", "443"} {
+			t.Run("port_"+port, func(t *testing.T) {
+				log := installFakeRuntime(t, fakeRuntimeOpts{roles: []role.Status{role.StatusNo, role.StatusYes}})
+				var out, errb bytes.Buffer
+				args := []string{"node", "service", "install", "--name", "jp1", "--server", "203.0.113.10", "--port", port, "--sni", "example.com"}
+				if code := run(args, &out, &errb); code != 1 {
+					t.Fatalf("exit = %d, want 1", code)
+				}
+				if !strings.Contains(errb.String(), "reserved by the local subscription center") {
+					t.Fatalf("stderr = %q, want port conflict reason", errb.String())
+				}
+				ev := log.list()
+				lockIdx, roleAfter := -1, false
+				for i, e := range ev {
+					if strings.HasPrefix(e, "lock:") {
+						lockIdx = i
+					}
+					if e == "role" && lockIdx >= 0 && i > lockIdx {
+						roleAfter = true
+					}
+					if e == "download" {
+						t.Fatalf("the transaction started although the rechecked role is 'yes' on port %s: %v", port, ev)
+					}
+				}
+				if !roleAfter {
+					t.Fatalf("role must be rechecked after the lock, events = %v", ev)
+				}
+			})
 		}
 	})
 
@@ -519,4 +557,59 @@ func TestReportServiceResultExitCodes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNodeServiceHy2RoutingAndLocks(t *testing.T) {
+	t.Run("unknown --type exits 2 without locking", func(t *testing.T) {
+		log := installFakeRuntime(t, fakeRuntimeOpts{})
+		var out, errb bytes.Buffer
+		code := run([]string{"node", "service", "show", "--type", "bogus"}, &out, &errb)
+		if code != 2 {
+			t.Fatalf("exit = %d, want 2; stderr: %s", code, errb.String())
+		}
+		if len(log.list()) != 0 {
+			t.Fatalf("unknown --type must not touch runtime: %v", log.list())
+		}
+	})
+
+	t.Run("show --type hysteria2 takes only L4", func(t *testing.T) {
+		log := installFakeRuntime(t, fakeRuntimeOpts{})
+		var out, errb bytes.Buffer
+		code := run([]string{"node", "service", "show", "--type", "hysteria2"}, &out, &errb)
+		if code != 1 { // fake host has no hy2 instance
+			t.Fatalf("exit = %d, want 1; stderr: %s", code, errb.String())
+		}
+		var locks []string
+		for _, e := range log.list() {
+			if strings.HasPrefix(e, "lock:") {
+				locks = append(locks, e)
+			}
+		}
+		if len(locks) != 1 || locks[0] != "lock:L4" {
+			t.Fatalf("show --type hysteria2 must take exactly L4, took %v", locks)
+		}
+	})
+
+	t.Run("install --type hysteria2 takes L1 then L4", func(t *testing.T) {
+		log := installFakeRuntime(t, fakeRuntimeOpts{})
+		var out, errb bytes.Buffer
+		// Missing required flags exits 2 before locking.
+		if code := run([]string{"node", "service", "install", "--type", "hysteria2"}, &out, &errb); code != 2 {
+			t.Fatalf("missing flags exit = %d, want 2", code)
+		}
+		// Valid flags reach lock:L1 then lock:L4.
+		out.Reset()
+		errb.Reset()
+		_ = run([]string{"node", "service", "install", "--type", "hysteria2",
+			"--name", "hy1", "--server", "1.2.3.4", "--port", "8443", "--sni", "hy.example.com"}, &out, &errb)
+		var locks []string
+		for _, e := range log.list() {
+			if strings.HasPrefix(e, "lock:") {
+				locks = append(locks, e)
+			}
+		}
+		if len(locks) != 1 || locks[0] != "lock:L1+L4" {
+			t.Fatalf("install --type hysteria2 must take [lock:L1+L4], took %v", locks)
+		}
+	})
 }

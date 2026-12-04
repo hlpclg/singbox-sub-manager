@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -10,15 +12,16 @@ import (
 	"strconv"
 	"strings"
 	"text/tabwriter"
+	"time"
 
-	"context"
 	"github.com/hlpclg/singbox-sub-manager/internal/health/remote"
 	"github.com/hlpclg/singbox-sub-manager/internal/hostlock"
+	"github.com/hlpclg/singbox-sub-manager/internal/hy2node"
 	"github.com/hlpclg/singbox-sub-manager/internal/nodes"
 	"github.com/hlpclg/singbox-sub-manager/internal/publish"
 	"github.com/hlpclg/singbox-sub-manager/internal/realitynode"
+	"github.com/hlpclg/singbox-sub-manager/internal/role"
 	"golang.org/x/term"
-	"time"
 )
 
 // defaultNodesPath is a var, not a const, so tests can redirect the
@@ -42,8 +45,11 @@ const (
 type nodeLockEnv struct {
 	lockPaths       hostlock.Paths
 	acquire         func(ctx context.Context, paths hostlock.Paths, opts hostlock.AcquireOptions, levels ...hostlock.Level) (*hostlock.Lease, error)
+	detectRole      func() role.Result
 	realityRoots    realitynode.Roots
 	realityFS       realitynode.StateFS
+	hy2Roots        hy2node.Roots
+	hy2FS           hy2node.StateFS
 	publishTxnDir   string
 	publishTombGlob string
 }
@@ -52,10 +58,15 @@ var newNodeLockEnv = productionNodeLockEnv
 
 func productionNodeLockEnv() nodeLockEnv {
 	return nodeLockEnv{
-		lockPaths:       hostlock.ProdPaths(),
-		acquire:         hostlock.Acquire,
+		lockPaths: hostlock.ProdPaths(),
+		acquire:   hostlock.Acquire,
+		detectRole: func() role.Result {
+			return role.DetectSubscriptionCenter(role.OSFS(), role.ProdPaths())
+		},
 		realityRoots:    realitynode.ProdRoots(),
 		realityFS:       realitynode.OSStateFS(),
+		hy2Roots:        hy2node.ProdRoots(),
+		hy2FS:           hy2node.OSStateFS(),
 		publishTxnDir:   publishTxnDir,
 		publishTombGlob: publishTombGlob,
 	}
@@ -102,17 +113,12 @@ func resolveForPathIdentity(path string) (string, error) {
 	return filepath.Join(realDir, file), nil
 }
 
-// legacyGuardReason implements spec §11.2/§11.5's reverse check, shared by
-// the default-nodes.conf write path (node.go) and independent restore
-// (backup.go): after the relevant lock is held, refuse to proceed if this
-// host shows any trace of a Reality node instance, or a leftover publish
-// transaction/tombstone. Returns "" when clear to proceed.
-func legacyGuardReason(roots realitynode.Roots, fsys realitynode.StateFS, publishTxnDir, publishTombGlob string) string {
-	state := realitynode.DetectInstanceState(fsys, roots)
-	if state.Status != realitynode.StatusNotInstalled {
-		return "this host has Reality node instance traces; refusing to write here"
-	}
-	if _, err := os.Stat(publishTxnDir); err == nil {
+// publishTxnGuardReason enforces the top-level publish-transaction protection
+// (spec §4.2): refuse unconditionally whenever a leftover publish transaction
+// directory (including a dangling symlink, matching internal/publish's Lstat
+// check) or tombstone exists, even if no Reality/Hy2 instance is present.
+func publishTxnGuardReason(publishTxnDir, publishTombGlob string) string {
+	if _, err := os.Lstat(publishTxnDir); err == nil {
 		return "a leftover publish transaction exists; run `proxyctl node publish --recover` first"
 	}
 	if matches, _ := filepath.Glob(publishTombGlob); len(matches) > 0 {
@@ -121,10 +127,117 @@ func legacyGuardReason(roots realitynode.Roots, fsys realitynode.StateFS, publis
 	return ""
 }
 
+// readTrustedRealityListenPort reads and validates instance.json.listen_port
+// from a Reality instance already classified as Installed or
+// UninstalledKeepIdentity.
+func readTrustedRealityListenPort(roots realitynode.Roots, fsys realitynode.StateFS) (int, error) {
+	data, err := fsys.ReadFile(roots.Instance)
+	if err != nil {
+		return 0, err
+	}
+	var inst realitynode.InstanceFile
+	if err := json.Unmarshal(data, &inst); err != nil {
+		return 0, err
+	}
+	if inst.Schema != 1 || inst.ListenPort < 1 || inst.ListenPort > 65535 {
+		return 0, fmt.Errorf("invalid instance.json schema=%d listen_port=%d", inst.Schema, inst.ListenPort)
+	}
+	return inst.ListenPort, nil
+}
+
+// restoreGuardReason implements spec §4.2 item 2 for proxyctl restore:
+// first enforce publish-transaction protection unconditionally, then inspect
+// Reality instance state (allowing clean non-80/443 coexistence while
+// refusing unfinished transactions, inconsistent assets, and 80/443 instances).
+func restoreGuardReason(roots realitynode.Roots, fsys realitynode.StateFS, publishTxnDir, publishTombGlob string) string {
+	return restoreGuardReasonWithHy2(roots, fsys, hy2node.Roots{}, hy2node.StateFS{}, publishTxnDir, publishTombGlob)
+}
+
+func restoreGuardReasonWithHy2(
+	roots realitynode.Roots,
+	fsys realitynode.StateFS,
+	hy2Roots hy2node.Roots,
+	hy2FS hy2node.StateFS,
+	publishTxnDir, publishTombGlob string,
+) string {
+	if reason := publishTxnGuardReason(publishTxnDir, publishTombGlob); reason != "" {
+		return reason
+	}
+	state := realitynode.DetectInstanceState(fsys, roots)
+	switch state.Status {
+	case realitynode.StatusNotInstalled:
+		// ok
+	case realitynode.StatusUnfinishedTxn:
+		return "this host has an unfinished Reality node instance transaction; run `proxyctl node service recover` first"
+	case realitynode.StatusInconsistent:
+		return "this host has inconsistent Reality node instance traces; refusing to write here"
+	case realitynode.StatusInstalled, realitynode.StatusUninstalledKeepIdentity:
+		port, err := readTrustedRealityListenPort(roots, fsys)
+		if err != nil {
+			return fmt.Sprintf("this host has a Reality node instance whose listen_port cannot be trusted (%v); refusing to restore here", err)
+		}
+		if port == 80 || port == 443 {
+			return fmt.Sprintf("this host has a Reality node instance configured on port %d (conflicts with subscription center TCP 80/443); refusing to restore here", port)
+		}
+	default:
+		return "this host has Reality node instance traces; refusing to write here"
+	}
+	if hy2Roots.Manifest != "" && hy2FS.Stat != nil {
+		hstate := hy2node.DetectInstanceState(hy2FS, hy2Roots)
+		switch hstate.Status {
+		case hy2node.StatusNotInstalled, hy2node.StatusInstalled, hy2node.StatusUninstalledKeepIdentity:
+			return ""
+		case hy2node.StatusUnfinishedTxn:
+			return "this host has an unfinished Hysteria2 node instance transaction; run `proxyctl node service recover --type hysteria2` first"
+		default:
+			return "this host has inconsistent Hysteria2 node instance traces; refusing to write here"
+		}
+	}
+	return ""
+}
+
+// defaultNodesGuardReason implements spec §4.2 item 4 for default nodes.conf
+// compat CRUD: enforce publish-transaction protection unconditionally, and
+// refuse only on standalone node hosts (role == StatusNo with Reality/Hy2 assets);
+// co-hosted subscription centers (role == StatusYes) are allowed.
+func defaultNodesGuardReason(detectRole func() role.Result, roots realitynode.Roots, fsys realitynode.StateFS, publishTxnDir, publishTombGlob string) string {
+	return defaultNodesGuardReasonWithHy2(detectRole, roots, fsys, hy2node.Roots{}, hy2node.StateFS{}, publishTxnDir, publishTombGlob)
+}
+
+func defaultNodesGuardReasonWithHy2(
+	detectRole func() role.Result,
+	roots realitynode.Roots,
+	fsys realitynode.StateFS,
+	hy2Roots hy2node.Roots,
+	hy2FS hy2node.StateFS,
+	publishTxnDir, publishTombGlob string,
+) string {
+	if reason := publishTxnGuardReason(publishTxnDir, publishTombGlob); reason != "" {
+		return reason
+	}
+	r := role.Result{Status: role.StatusNo}
+	if detectRole != nil {
+		r = detectRole()
+	}
+	if r.Status == role.StatusNo {
+		state := realitynode.DetectInstanceState(fsys, roots)
+		if state.Status != realitynode.StatusNotInstalled {
+			return "this host has Reality node instance traces and is not a subscription center; refusing to write default nodes.conf here"
+		}
+		if hy2Roots.Manifest != "" && hy2FS.Stat != nil {
+			hstate := hy2node.DetectInstanceState(hy2FS, hy2Roots)
+			if hstate.Status != hy2node.StatusNotInstalled {
+				return "this host has Hysteria2 node instance traces and is not a subscription center; refusing to write default nodes.conf here"
+			}
+		}
+	}
+	return ""
+}
+
 // withDefaultNodesLock runs fn immediately, unlocked, for any --nodes path
 // other than the default nodes.conf (unchanged pre-v0.10 behavior). For the
 // default path, it takes L1 (spec §11.2) and rejects with exit 1 if the
-// legacy guard finds a reason to, before ever calling fn — so a rejection
+// guard finds a reason to, before ever calling fn — so a rejection
 // never touches the file. Interactive prompting for missing fields (node
 // add) must happen before this is called: spec §4.4 requires prompting to
 // finish, unlocked, before L1 is taken.
@@ -146,7 +259,7 @@ func withDefaultNodesLock(path string, stderr io.Writer, fn func() int) int {
 	}
 	defer lease.Release()
 
-	if reason := legacyGuardReason(env.realityRoots, env.realityFS, env.publishTxnDir, env.publishTombGlob); reason != "" {
+	if reason := defaultNodesGuardReasonWithHy2(env.detectRole, env.realityRoots, env.realityFS, env.hy2Roots, env.hy2FS, env.publishTxnDir, env.publishTombGlob); reason != "" {
 		fmt.Fprintln(stderr, "error:", reason)
 		return 1
 	}

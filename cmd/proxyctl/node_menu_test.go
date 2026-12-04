@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/hlpclg/singbox-sub-manager/internal/hostlock"
+	"github.com/hlpclg/singbox-sub-manager/internal/hy2node"
 	"github.com/hlpclg/singbox-sub-manager/internal/nodes"
 	"github.com/hlpclg/singbox-sub-manager/internal/realitynode"
 	"github.com/hlpclg/singbox-sub-manager/internal/role"
@@ -93,6 +94,7 @@ func newMenuFixture(t *testing.T, lines ...string) *menuFixture {
 			m.stateCalls++
 			return realitynode.DetectResult{Status: realitynode.StatusNotInstalled}
 		},
+		instancePort:   func() (int, error) { return 8443, nil },
 		publishPending: func() bool { return false },
 		publicIPv4:     func(context.Context) (string, error) { m.ipCalls++; return "203.0.113.7", nil },
 		dispatch: func(args []string, stdout, stderr io.Writer) int {
@@ -215,10 +217,10 @@ func TestNodeMenuTTYMatrix(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("code=%d", code)
 		}
-		if !strings.Contains(out, "主机角色：订阅中心=不确定(install.json missing or unreadable; default nodes.conf does not exist)；Reality 代理服务=未安装") {
+		if !strings.Contains(out, "主机角色：订阅中心=不确定(install.json missing or unreadable; default nodes.conf does not exist)；Reality=未安装；Hysteria2=未安装") {
 			t.Fatalf("role line wrong:\n%s", out)
 		}
-		for _, item := range []string{"1) 安装 VLESS Reality 服务", "2) 显示注册命令", "3) 幂等重装", "4) 卸载",
+		for _, item := range []string{"1) 安装代理服务（VLESS Reality / Hysteria2）", "2) 显示注册命令", "3) 幂等重装", "4) 卸载",
 			"5) 添加远程节点", "6) 管理节点", "7) 重新发布订阅", "0) 退出"} {
 			if !strings.Contains(out, item) {
 				t.Errorf("menu is missing %q", item)
@@ -228,7 +230,7 @@ func TestNodeMenuTTYMatrix(t *testing.T) {
 		// unavailable and carry the role reason; reinstall/uninstall are
 		// unavailable because of the instance state (not installed).
 		for _, tc := range []struct{ item, reason string }{
-			{"1) 安装 VLESS Reality 服务", "订阅中心角色不确定"},
+			{"1) 安装代理服务（VLESS Reality / Hysteria2）", "订阅中心角色不确定"},
 			{"5) 添加远程节点", "订阅中心角色不确定"},
 			{"6) 管理节点", "订阅中心角色不确定"},
 			{"7) 重新发布订阅", "订阅中心角色不确定"},
@@ -260,9 +262,9 @@ func TestNodeMenuTTYMatrix(t *testing.T) {
 			{"node machine, uninstalled but identity kept", role.StatusNo, realitynode.StatusUninstalledKeepIdentity,
 				[]string{"2)", "3)", "4)"}, map[string]string{"1)": "已卸载"}},
 			{"subscription center, not installed", role.StatusYes, realitynode.StatusNotInstalled,
-				[]string{"2)", "5)", "6)", "7)"}, map[string]string{"1)": "本机是订阅中心", "3)": "未安装"}},
-			{"subscription center, installed (should not happen) cannot reinstall", role.StatusYes, realitynode.StatusInstalled,
-				[]string{"2)", "4)", "5)", "6)", "7)"}, map[string]string{"1)": "已安装", "3)": "本机是订阅中心"}},
+				[]string{"1)", "2)", "5)", "6)", "7)"}, map[string]string{"3)": "未安装"}},
+			{"subscription center, installed on non-80/443 can reinstall", role.StatusYes, realitynode.StatusInstalled,
+				[]string{"2)", "3)", "4)", "5)", "6)", "7)"}, map[string]string{"1)": "已安装"}},
 			{"inconsistent instance lists its reasons", role.StatusNo, realitynode.StatusInconsistent,
 				[]string{"2)"}, map[string]string{"1)": "不一致", "3)": "不一致", "4)": "不一致"}},
 			{"unfinished instance transaction", role.StatusNo, realitynode.StatusUnfinishedTxn,
@@ -270,6 +272,22 @@ func TestNodeMenuTTYMatrix(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				m := newMenuFixture(t, "0").withRole(tc.role).withState(tc.state, "unit missing")
+				// Mirror the same state on Hysteria2 so top-level item availability reflects
+				// both protocols being in tc.state.
+				m.env.hy2State = func() hy2node.DetectResult {
+					switch tc.state {
+					case realitynode.StatusInstalled:
+						return hy2node.DetectResult{Status: hy2node.StatusInstalled}
+					case realitynode.StatusUninstalledKeepIdentity:
+						return hy2node.DetectResult{Status: hy2node.StatusUninstalledKeepIdentity}
+					case realitynode.StatusInconsistent:
+						return hy2node.DetectResult{Status: hy2node.StatusInconsistent, Reasons: []string{"unit missing"}}
+					case realitynode.StatusUnfinishedTxn:
+						return hy2node.DetectResult{Status: hy2node.StatusUnfinishedTxn}
+					default:
+						return hy2node.DetectResult{Status: hy2node.StatusNotInstalled}
+					}
+				}
 				_, out, _ := m.run()
 				for _, id := range tc.available {
 					if line := lineWith(out, id); line == "" || strings.Contains(line, "不可用") {
@@ -365,7 +383,7 @@ func lineWith(out, id string) string {
 
 func TestMenuServiceActions(t *testing.T) {
 	t.Run("install: the detected IPv4 is only a default the user must confirm", func(t *testing.T) {
-		m := newMenuFixture(t, "1", "jp1", "", "", "", "y")
+		m := newMenuFixture(t, "1", "1", "jp1", "", "", "", "y")
 		code, out, _ := m.run()
 		if code != 0 {
 			t.Fatalf("code=%d", code)
@@ -385,7 +403,7 @@ func TestMenuServiceActions(t *testing.T) {
 	})
 
 	t.Run("install: the user can override the defaults", func(t *testing.T) {
-		m := newMenuFixture(t, "1", "jp1", "198.51.100.4", "8443", "example.org", "y")
+		m := newMenuFixture(t, "1", "1", "jp1", "198.51.100.4", "8443", "example.org", "y")
 		if code, _, _ := m.run(); code != 0 {
 			t.Fatalf("code=%d", code)
 		}
@@ -396,7 +414,7 @@ func TestMenuServiceActions(t *testing.T) {
 
 	t.Run("install: declining the confirmation dispatches nothing", func(t *testing.T) {
 		for _, answer := range []string{"n", "", "no", "x"} {
-			m := newMenuFixture(t, "1", "jp1", "", "", "", answer)
+			m := newMenuFixture(t, "1", "1", "jp1", "", "", "", answer)
 			code, out, _ := m.run()
 			if code != 0 || len(m.dispatched) != 0 {
 				t.Fatalf("answer %q: code=%d dispatched=%v", answer, code, m.dispatched)
@@ -408,7 +426,7 @@ func TestMenuServiceActions(t *testing.T) {
 	})
 
 	t.Run("install: EOF before the confirmation dispatches nothing", func(t *testing.T) {
-		m := newMenuFixture(t, "1", "jp1", "", "", "")
+		m := newMenuFixture(t, "1", "1", "jp1", "", "", "")
 		code, _, _ := m.run()
 		if code != 0 || len(m.dispatched) != 0 {
 			t.Fatalf("code=%d dispatched=%v", code, m.dispatched)
@@ -416,7 +434,7 @@ func TestMenuServiceActions(t *testing.T) {
 	})
 
 	t.Run("install: without a detected IP the server must be typed", func(t *testing.T) {
-		m := newMenuFixture(t, "1", "jp1", "", "198.51.100.4", "", "", "y")
+		m := newMenuFixture(t, "1", "1", "jp1", "", "198.51.100.4", "", "", "y")
 		m.env.publicIPv4 = func(context.Context) (string, error) { m.ipCalls++; return "", errors.New("offline") }
 		code, out, _ := m.run()
 		if code != 0 {
@@ -431,7 +449,7 @@ func TestMenuServiceActions(t *testing.T) {
 	})
 
 	t.Run("install: invalid values are reported before confirmation, exit 2, nothing dispatched", func(t *testing.T) {
-		m := newMenuFixture(t, "1", "jp1", "", "70000", "", "y")
+		m := newMenuFixture(t, "1", "1", "jp1", "", "70000", "", "y")
 		code, out, errb := m.run()
 		if len(m.dispatched) != 0 {
 			t.Fatalf("dispatched=%v out=%s err=%s", m.dispatched, out, errb)
@@ -449,15 +467,15 @@ func TestMenuServiceActions(t *testing.T) {
 			want  string
 			shown string
 		}{
-			{"show", realitynode.StatusInstalled, []string{"2", "y"}, "service show", "sudo proxyctl node service show"},
-			{"show default is yes", realitynode.StatusInstalled, []string{"2", ""}, "service show", "sudo proxyctl node service show"},
-			{"reinstall", realitynode.StatusInstalled, []string{"3", "y"}, "service reinstall", "sudo proxyctl node service reinstall"},
-			{"uninstall keep identity", realitynode.StatusInstalled, []string{"4", "1", "y"}, "service uninstall", "sudo proxyctl node service uninstall"},
-			{"purge without export", realitynode.StatusInstalled, []string{"4", "2", "n", "y"}, "service uninstall --purge", "sudo proxyctl node service uninstall --purge"},
-			{"purge with export", realitynode.StatusInstalled, []string{"4", "2", "y", "/root/reality backup's.tgz", "y"},
+			{"show", realitynode.StatusInstalled, []string{"2", "1", "y"}, "service show", "sudo proxyctl node service show"},
+			{"show default is yes", realitynode.StatusInstalled, []string{"2", "1", ""}, "service show", "sudo proxyctl node service show"},
+			{"reinstall", realitynode.StatusInstalled, []string{"3", "1", "y"}, "service reinstall", "sudo proxyctl node service reinstall"},
+			{"uninstall keep identity", realitynode.StatusInstalled, []string{"4", "1", "1", "y"}, "service uninstall", "sudo proxyctl node service uninstall"},
+			{"purge without export", realitynode.StatusInstalled, []string{"4", "1", "2", "n", "y"}, "service uninstall --purge", "sudo proxyctl node service uninstall --purge"},
+			{"purge with export", realitynode.StatusInstalled, []string{"4", "1", "2", "y", "/root/reality backup's.tgz", "y"},
 				"service uninstall --purge --export-backup /root/reality backup's.tgz",
 				`sudo proxyctl node service uninstall --purge --export-backup '/root/reality backup'\''s.tgz'`},
-			{"purge from uninstalled state", realitynode.StatusUninstalledKeepIdentity, []string{"4", "n", "y"}, "service uninstall --purge",
+			{"purge from uninstalled state", realitynode.StatusUninstalledKeepIdentity, []string{"4", "1", "n", "y"}, "service uninstall --purge",
 				"sudo proxyctl node service uninstall --purge"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -477,7 +495,7 @@ func TestMenuServiceActions(t *testing.T) {
 	})
 
 	t.Run("uninstalled-but-kept offers only the purge choice", func(t *testing.T) {
-		m := newMenuFixture(t, "4", "n").withRole(role.StatusNo).withState(realitynode.StatusUninstalledKeepIdentity)
+		m := newMenuFixture(t, "4", "1", "n").withRole(role.StatusNo).withState(realitynode.StatusUninstalledKeepIdentity)
 		_, out, _ := m.run()
 		if strings.Contains(out, "卸载并保留身份") {
 			t.Fatalf("keep-identity uninstall is not allowed from this state:\n%s", out)
@@ -492,7 +510,7 @@ func TestMenuServiceActions(t *testing.T) {
 
 	t.Run("a dispatched command's exit code is returned as-is", func(t *testing.T) {
 		for _, rc := range []int{0, 1, 4, 5} {
-			m := newMenuFixture(t, "2", "y").withState(realitynode.StatusInstalled)
+			m := newMenuFixture(t, "2", "1", "y").withState(realitynode.StatusInstalled)
 			m.dispatchRC = rc
 			if code, _, _ := m.run(); code != rc {
 				t.Errorf("code=%d, want the business code %d", code, rc)
@@ -576,7 +594,7 @@ func TestMenuPublishFlow(t *testing.T) {
 	}
 
 	t.Run("add remote node publishes through --publish", func(t *testing.T) {
-		lines := []string{"5", "jp1", "203.0.113.9", "", "www.microsoft.com", cliUUID, cliPubKey, "ab12", "y"}
+		lines := []string{"5", "1", "jp1", "203.0.113.9", "", "www.microsoft.com", cliUUID, cliPubKey, "ab12", "y"}
 		f, m := publishMenuFixture(t, lines, publishRuntimeOpts{})
 		code, out, errb := m.run()
 		if code != 0 {
@@ -603,7 +621,7 @@ func TestMenuPublishFlow(t *testing.T) {
 	})
 
 	t.Run("add with an empty short id prints '' for it", func(t *testing.T) {
-		lines := []string{"5", "jp2", "203.0.113.10", "", "www.microsoft.com", cliUUID, cliPubKey, "", "y"}
+		lines := []string{"5", "1", "jp2", "203.0.113.10", "", "www.microsoft.com", cliUUID, cliPubKey, "", "y"}
 		f, m := publishMenuFixture(t, lines, publishRuntimeOpts{})
 		code, out, errb := m.run()
 		if code != 0 {
@@ -1041,6 +1059,116 @@ func TestFetchPublicIPv4(t *testing.T) {
 		cancel()
 		if err := <-done; err == nil {
 			t.Fatal("expected an error after cancellation")
+		}
+	})
+}
+
+func TestNodeMenuHy2Flows(t *testing.T) {
+	t.Run("role line shows Hysteria2 state and unfinished hy2 txn banner", func(t *testing.T) {
+		m := newMenuFixture(t, "0")
+		m.env.hy2State = func() hy2node.DetectResult {
+			return hy2node.DetectResult{Status: hy2node.StatusUnfinishedTxn}
+		}
+		code, out, _ := m.run()
+		if code != 0 {
+			t.Fatalf("code=%d", code)
+		}
+		if !strings.Contains(out, "主机角色：订阅中心=否；Reality=未安装；Hysteria2=未完成事务") {
+			t.Fatalf("missing hy2 state in role line:\n%s", out)
+		}
+		if !strings.Contains(out, "sudo proxyctl node service recover --type hysteria2") {
+			t.Fatalf("missing hy2 recover banner:\n%s", out)
+		}
+	})
+
+	t.Run("item 1 -> 2 dispatches install --type hysteria2", func(t *testing.T) {
+		m := newMenuFixture(t, "1", "2", "hy-jp", "", "8443", "hy.example.com", "y")
+		m.env.hy2State = func() hy2node.DetectResult {
+			return hy2node.DetectResult{Status: hy2node.StatusNotInstalled}
+		}
+		code, out, errb := m.run()
+		if code != 0 {
+			t.Fatalf("code=%d err=%q out=%q", code, errb, out)
+		}
+		if len(m.dispatched) != 1 {
+			t.Fatalf("dispatched=%v, want 1 call", m.dispatched)
+		}
+		got := strings.Join(m.dispatched[0], " ")
+		if !strings.Contains(got, "service install --type hysteria2 --name hy-jp --server 203.0.113.7 --port 8443 --sni hy.example.com") {
+			t.Fatalf("unexpected dispatched args: %q", got)
+		}
+	})
+
+	t.Run("item 2 -> 2 dispatches show --type hysteria2", func(t *testing.T) {
+		m := newMenuFixture(t, "2", "2", "y")
+		m.env.hy2State = func() hy2node.DetectResult {
+			return hy2node.DetectResult{Status: hy2node.StatusInstalled}
+		}
+		code, _, errb := m.run()
+		if code != 0 {
+			t.Fatalf("code=%d err=%q", code, errb)
+		}
+		if len(m.dispatched) != 1 || strings.Join(m.dispatched[0], " ") != "service show --type hysteria2" {
+			t.Fatalf("dispatched=%v", m.dispatched)
+		}
+	})
+
+	t.Run("item 3 -> 2 dispatches reinstall --type hysteria2", func(t *testing.T) {
+		m := newMenuFixture(t, "3", "2", "y")
+		m.env.hy2State = func() hy2node.DetectResult {
+			return hy2node.DetectResult{Status: hy2node.StatusInstalled}
+		}
+		code, _, errb := m.run()
+		if code != 0 {
+			t.Fatalf("code=%d err=%q", code, errb)
+		}
+		if len(m.dispatched) != 1 || strings.Join(m.dispatched[0], " ") != "service reinstall --type hysteria2" {
+			t.Fatalf("dispatched=%v", m.dispatched)
+		}
+	})
+
+	t.Run("item 3 -> 2 dispatches reinstall --type hysteria2 when cert missing (hy2CanReinstall)", func(t *testing.T) {
+		m := newMenuFixture(t, "3", "2", "y")
+		m.env.hy2State = func() hy2node.DetectResult {
+			return hy2node.DetectResult{Status: hy2node.StatusInconsistent, Reasons: []string{"missing asset: server.crt"}}
+		}
+		m.env.hy2CanReinstall = func() bool { return true }
+		code, _, errb := m.run()
+		if code != 0 {
+			t.Fatalf("code=%d err=%q", code, errb)
+		}
+		if len(m.dispatched) != 1 || strings.Join(m.dispatched[0], " ") != "service reinstall --type hysteria2" {
+			t.Fatalf("dispatched=%v", m.dispatched)
+		}
+	})
+
+	t.Run("item 4 -> 2 dispatches uninstall --type hysteria2", func(t *testing.T) {
+		m := newMenuFixture(t, "4", "2", "1", "y")
+		m.env.hy2State = func() hy2node.DetectResult {
+			return hy2node.DetectResult{Status: hy2node.StatusInstalled}
+		}
+		code, _, errb := m.run()
+		if code != 0 {
+			t.Fatalf("code=%d err=%q", code, errb)
+		}
+		if len(m.dispatched) != 1 || strings.Join(m.dispatched[0], " ") != "service uninstall --type hysteria2" {
+			t.Fatalf("dispatched=%v", m.dispatched)
+		}
+	})
+
+	t.Run("item 5 -> 2 dispatches add --publish --type hysteria2", func(t *testing.T) {
+		lines := []string{"5", "2", "hy-remote", "203.0.113.20", "8443", "hy.example.com", "pw123456", "obfs123456", "y"}
+		f, m := publishMenuFixture(t, lines, publishRuntimeOpts{})
+		code, out, errb := m.run()
+		if code != 0 {
+			t.Fatalf("code=%d err=%q out=%q", code, errb, out)
+		}
+		if got := f.nodeNames(); got != "A,B,hy-remote" {
+			t.Fatalf("nodes = %s, want A,B,hy-remote", got)
+		}
+		want := "add --publish --type hysteria2 --server 203.0.113.20 --port 8443 --password pw123456 --obfs-password obfs123456 --sni hy.example.com --name hy-remote"
+		if m.dispatchedLine(0) != want {
+			t.Fatalf("dispatched %q, want %q", m.dispatchedLine(0), want)
 		}
 	})
 }

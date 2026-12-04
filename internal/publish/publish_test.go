@@ -1389,3 +1389,103 @@ func TestLoopbackFetcherHonorsContext(t *testing.T) {
 		t.Errorf("goroutines leaked by the fetcher: %d before, %d after", before, after)
 	}
 }
+
+func TestPublish_EmptyCenterFirstAddAndZeroEnabledGuard(t *testing.T) {
+	setupEmpty := func(t *testing.T, content string) *fixture {
+		t.Helper()
+		f := newFixture(t)
+		writeFileMode(t, f.nodesPath, []byte(content), 0600)
+		_ = os.Remove(f.clashPath())
+		_ = os.Remove(f.srPath())
+		return f
+	}
+
+	t.Run("first add --publish succeeds on schema-v2 empty nodes.conf", func(t *testing.T) {
+		f := setupEmpty(t, "# schema-version: 2\n")
+		res := Run(ctxBG(), f.env, Params{Mutation: Mutation{Kind: KindAdd, Node: realityNode("first-reality")}})
+		if res.ExitCode() != 0 {
+			t.Fatalf("ExitCode = %d, err = %v, cause = %v", res.ExitCode(), res.Err, res.Cause)
+		}
+		ns, format, err := nodes.Load(f.nodesPath)
+		if err != nil || format != nodes.FormatSectioned || len(ns) != 1 || ns[0].Name != "first-reality" {
+			t.Fatalf("nodes.Load = (%+v, %v, %v), want 1 sectioned node", ns, format, err)
+		}
+		if _, err := os.Stat(f.clashPath()); err != nil {
+			t.Errorf("clash.yaml not created: %v", err)
+		}
+		if _, err := os.Stat(f.srPath()); err != nil {
+			t.Errorf("sr.txt not created: %v", err)
+		}
+	})
+
+	t.Run("first add --publish succeeds on FormatEmpty nodes.conf", func(t *testing.T) {
+		f := setupEmpty(t, "")
+		res := Run(ctxBG(), f.env, Params{Mutation: Mutation{Kind: KindAdd, Node: hy2Node("first-hy2")}})
+		if res.ExitCode() != 0 {
+			t.Fatalf("ExitCode = %d, err = %v, cause = %v", res.ExitCode(), res.Err, res.Cause)
+		}
+		ns, format, err := nodes.Load(f.nodesPath)
+		if err != nil || format != nodes.FormatSectioned || len(ns) != 1 || ns[0].Name != "first-hy2" {
+			t.Fatalf("nodes.Load = (%+v, %v, %v), want 1 sectioned node", ns, format, err)
+		}
+		if _, err := os.Stat(f.clashPath()); err != nil {
+			t.Errorf("clash.yaml not created: %v", err)
+		}
+		if _, err := os.Stat(f.srPath()); err != nil {
+			t.Errorf("sr.txt not created: %v", err)
+		}
+	})
+
+	t.Run("direct publish on schema-v2 empty nodes.conf fails without writing", func(t *testing.T) {
+		f := setupEmpty(t, "# schema-version: 2\n")
+		res := Run(ctxBG(), f.env, Params{Mutation: Mutation{Kind: KindPublish}})
+		if res.ExitCode() != 1 {
+			t.Fatalf("ExitCode = %d, want 1", res.ExitCode())
+		}
+		if _, err := os.Stat(f.clashPath()); !os.IsNotExist(err) {
+			t.Errorf("clash.yaml should not be created on rejected publish, err=%v", err)
+		}
+		if _, err := os.Stat(f.srPath()); !os.IsNotExist(err) {
+			t.Errorf("sr.txt should not be created on rejected publish, err=%v", err)
+		}
+	})
+
+	t.Run("first add disabled node fails without writing", func(t *testing.T) {
+		f := setupEmpty(t, "# schema-version: 2\n")
+		n := realityNode("disabled-first")
+		n.Enabled = false
+		res := Run(ctxBG(), f.env, Params{Mutation: Mutation{Kind: KindAdd, Node: n}})
+		if res.ExitCode() != 1 {
+			t.Fatalf("ExitCode = %d, want 1", res.ExitCode())
+		}
+		if _, err := os.Stat(f.clashPath()); !os.IsNotExist(err) {
+			t.Errorf("clash.yaml should not be created when enabled=0")
+		}
+	})
+
+	t.Run("disable or remove last enabled node fails without writing", func(t *testing.T) {
+		f := setupEmpty(t, "# schema-version: 2\n")
+		if res := Run(ctxBG(), f.env, Params{Mutation: Mutation{Kind: KindAdd, Node: realityNode("only")}}); res.ExitCode() != 0 {
+			t.Fatalf("seed add failed: %+v", res)
+		}
+		if res := Run(ctxBG(), f.env, Params{Mutation: Mutation{Kind: KindDisable, Name: "only"}}); res.ExitCode() != 1 {
+			t.Fatalf("disable last enabled ExitCode = %d, want 1", res.ExitCode())
+		}
+		if res := Run(ctxBG(), f.env, Params{Mutation: Mutation{Kind: KindRemove, Name: "only"}}); res.ExitCode() != 1 {
+			t.Fatalf("remove last enabled ExitCode = %d, want 1", res.ExitCode())
+		}
+	})
+
+	t.Run("cancelled context on empty center leaves no subscription artifacts", func(t *testing.T) {
+		f := setupEmpty(t, "# schema-version: 2\n")
+		ctx, cancel := context.WithCancel(ctxBG())
+		cancel()
+		res := Run(ctx, f.env, Params{Mutation: Mutation{Kind: KindAdd, Node: realityNode("cancel-first")}})
+		if res.ExitCode() != 1 {
+			t.Fatalf("ExitCode = %d, want 1", res.ExitCode())
+		}
+		if _, err := os.Stat(f.clashPath()); !os.IsNotExist(err) {
+			t.Errorf("clash.yaml should not exist after cancelled publish")
+		}
+	})
+}

@@ -30,10 +30,10 @@ type sourceFile struct {
 
 var defaultSource = []sourceFile{
 	{"etc/singbox-sub-manager/nodes.conf", "[hk]\nSERVER=1.2.3.4\n", 0600},
+	{"etc/singbox-sub-manager/install.json", `{"mode":"center","domain":"sub.example.com","caddy_config":"/etc/caddy/Caddyfile","subscription_root":"/var/www/proxy-sub","token_file":"/var/lib/singbox-sub-manager/token"}` + "\n", 0644},
 	{"etc/singbox-sub-manager/templates/clash.yaml", "proxies: []\n", 0644},
 	{"etc/singbox-sub-manager/certs/server.key", "PRIVATE KEY\n", 0600},
-	{"etc/sing-box/config.json", `{"log":{"level":"info"}}`, 0600},
-	{"etc/caddy/Caddyfile", "sub.example.com {\n}\n", 0640},
+	{"etc/caddy/Caddyfile", "sub.example.com {\n  handle /.well-known/proxyctl-health {\n    respond \"ok\" 200\n  }\n}\n", 0640},
 	{"var/lib/singbox-sub-manager/token", "deadbeef\n", 0600},
 	{"var/lib/singbox-sub-manager/monitor-state.json", `{"schema_version":1}`, 0600},
 	{"var/lib/singbox-sub-manager/monitor-paused", "", 0600},
@@ -380,14 +380,14 @@ func TestCreate_RecursesTreeAndSkipsNonRegularEntries(t *testing.T) {
 func TestCreate_RejectsExplicitSourceSymlink(t *testing.T) {
 	var present []sourceFile
 	for _, f := range defaultSource {
-		if f.rel == "etc/sing-box/config.json" {
+		if f.rel == "etc/caddy/Caddyfile" {
 			continue
 		}
 		present = append(present, f)
 	}
 	src := newSource(t, present)
-	target := writeSourceFile(t, src, sourceFile{"etc/sing-box/real.json", "{}", 0600})
-	if err := os.Symlink(target, filepath.Join(src, "etc", "sing-box", "config.json")); err != nil {
+	target := writeSourceFile(t, src, sourceFile{"etc/caddy/real.Caddyfile", "sub.example.com {\n}\n", 0600})
+	if err := os.Symlink(target, filepath.Join(src, "etc", "caddy", "Caddyfile")); err != nil {
 		t.Fatalf("symlink: %v", err)
 	}
 
@@ -398,6 +398,25 @@ func TestCreate_RejectsExplicitSourceSymlink(t *testing.T) {
 	}
 	if names := dirNames(t, backupDir); len(names) != 0 {
 		t.Errorf("backup dir holds %v after a rejected source, want nothing", names)
+	}
+}
+
+func TestCreate_PureCenterExcludesSingbox(t *testing.T) {
+	src := newSource(t, defaultSource)
+	// Place legacy sing-box config and standalone Reality assets; neither may be archived.
+	writeSourceFile(t, src, sourceFile{"etc/sing-box/config.json", `{"legacy":true}`, 0600})
+	writeSourceFile(t, src, sourceFile{"etc/proxyctl-reality/config.json", `{"reality":true}`, 0600})
+	writeSourceFile(t, src, sourceFile{"var/lib/proxyctl-reality/secrets.json", `{"uuid":"secret"}`, 0600})
+
+	backupDir := filepath.Join(t.TempDir(), "backups")
+	m, err := Create(context.Background(), CreateOptions{SourceRoot: src, BackupDir: backupDir, Now: fixedNow})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	for _, f := range m.Files {
+		if f.Path == "etc/sing-box/config.json" || strings.HasPrefix(f.Path, "etc/proxyctl-reality/") || strings.HasPrefix(f.Path, "var/lib/proxyctl-reality/") {
+			t.Errorf("pure-center archive unexpectedly included %q", f.Path)
+		}
 	}
 }
 
@@ -647,14 +666,14 @@ func sourceWithout(t *testing.T, rel string) string {
 }
 
 func TestCreate_RejectsExplicitSourceNonRegularVariants(t *testing.T) {
-	const target = "etc/sing-box/config.json"
+	const target = "etc/caddy/Caddyfile"
 
 	cases := []struct {
 		name  string
 		place func(t *testing.T, src, path string)
 	}{
 		{"hard link", func(t *testing.T, src, path string) {
-			real := writeSourceFile(t, src, sourceFile{"etc/sing-box/real.json", "{}", 0600})
+			real := writeSourceFile(t, src, sourceFile{"etc/caddy/real.Caddyfile", "sub.example.com {}\n", 0600})
 			if err := os.Link(real, path); err != nil {
 				t.Fatalf("hard link: %v", err)
 			}

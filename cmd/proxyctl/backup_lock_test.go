@@ -64,13 +64,13 @@ func TestBackupCreate_LockBusyRefusesWithoutCreating(t *testing.T) {
 // Restore: L2 -> L3 ordering, reverse release, and the reverse guard.
 // ---------------------------------------------------------------------------
 
-// TestRestore_L2ThenL3OrderAndReverseRelease proves restore acquires L2
-// before L3 and releases L3 before L2 (spec §11.1/§11.5), using dedicated
-// order-recording fakes rather than the shared harness countingLocker
-// (which does not track cross-lock ordering).
+// TestRestore_L1L2L3OrderAndReverseRelease proves independent restore acquires
+// L1 -> L2 -> L3 and releases L3 -> L2 -> L1 (spec §4.1), using dedicated
+// order-recording fakes rather than the shared harness countingLocker.
 func TestRestore_L2ThenL3OrderAndReverseRelease(t *testing.T) {
 	h := newHarness(t)
 	var order []string
+	h.env.newL1Lock = func() backup.Locker { return &orderedLocker{name: "L1", order: &order} }
 	h.env.newLock = func() backup.Locker { return &orderedLocker{name: "L2", order: &order} }
 	h.env.newL3Lock = func() backup.Locker { return &orderedLocker{name: "L3", order: &order} }
 	h.install(t)
@@ -80,7 +80,7 @@ func TestRestore_L2ThenL3OrderAndReverseRelease(t *testing.T) {
 		t.Fatalf("exit = %d, stderr = %s", code, stderr)
 	}
 
-	want := []string{"lock:L2", "lock:L3", "unlock:L3", "unlock:L2"}
+	want := []string{"lock:L1", "lock:L2", "lock:L3", "unlock:L3", "unlock:L2", "unlock:L1"}
 	if len(order) != len(want) {
 		t.Fatalf("order = %v, want %v", order, want)
 	}
