@@ -17,7 +17,7 @@ v0.10 起有两类主机，升级入口不同。**先确认这台主机是哪一
 从**目标版本的 Release** 下载 `bootstrap-node.sh`（脚本内置的版本就是目标版本，不接受环境变量或参数覆盖），再执行：
 
 ```bash
-curl -fsSLO https://github.com/hlpclg/singbox-sub-manager/releases/download/v0.10.2/bootstrap-node.sh
+curl -fsSLO https://github.com/hlpclg/singbox-sub-manager/releases/download/v0.11.0/bootstrap-node.sh
 ```
 
 ```bash
@@ -42,7 +42,18 @@ sudo bash bootstrap-node.sh --upgrade
 
 ## 订阅中心升级
 
-订阅中心用现有的 `install-proxy.sh update` / `rollback`（更新会话、配置快照、健康检查）。README“升级与回滚（install-proxy.sh update / rollback）”一节是通用步骤；下面是从 v0.9 升到 v0.10 的补充。
+订阅中心用 `install-proxy.sh update` / `rollback`（更新会话、配置快照、健康检查）。
+
+### 纯订阅中心迁移与升级要求
+
+- **旧订阅中心一次性迁移**：`install-proxy.sh update` 要求本机已彻底迁移为纯订阅中心（`install.json` 包含 `"mode": "center"`、Caddyfile 包含 `/.well-known/proxyctl-health`，且 `/etc/sing-box/config.json` 与 `/etc/systemd/system/sing-box.service` 均不存在）。未迁移的旧中心请先执行清理命令：
+  ```bash
+  sudo systemctl disable --now sing-box && sudo rm -f /etc/systemd/system/sing-box.service /etc/sing-box/config.json && sudo systemctl daemon-reload
+  ```
+  再运行 `sudo ./install-proxy.sh <domain> [email]` 刷新配置（自动保留 token 与 `nodes.conf`）。
+- **快照预检与空中心更新门禁**：`update` 在生成配置快照后、覆盖线上二进制前会分别用当前二进制和候选二进制执行 `restore --dry-run <snapshot>` 校验快照可恢复；健康检查门禁允许退出码 `0`，以及退出码 `2` 且全部非 `pass` 项均为 `status == "warn"` 且 `code == "uninitialized_subscription"` 的空中心状态，其他任何告警/失败或非法 JSON 一律触发自动回滚。
+- **最低版本门禁**：纯订阅中心上的 `update` 与 `rollback` 均拒绝降级或替换到低于 `v0.11.0`（不支持纯中心与 `https.caddy`）的旧版二进制。
+- **双协议节点兼容门禁（`v0.11.0+`）**：当主机存在 Reality 或独立 Hysteria2 节点资产时，所有二进制替换入口均按 `L1 [-> L2] -> L3 -> L4` 取锁、采集资产指纹并反序释放，分别执行 15 秒硬超时的 `node service show`（Reality）与 `node service show --type hysteria2`（Hysteria2），复核角色、未完成事务与资产指纹一致后才原子替换。
 
 ### 从 v0.9 升到 v0.10
 

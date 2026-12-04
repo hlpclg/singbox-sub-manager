@@ -6,10 +6,10 @@
 
 ## 本机代理服务命令（`proxyctl node service`，Task 7–8）
 
-`install`、`reinstall`、`show` 三个命令共同的顺序（规格 §8）：严格解析全部参数（含取值校验）→ 检查 root → 快速预检 → 取锁（`install`/`reinstall` 取 L1 再 L3，`show` 只取 L3，最长等待 10 秒）→ 取锁后复查 → 执行。命令必须以 root 运行；订阅中心角色必须是“否”，否则拒绝（`install`/`reinstall` 需要，快速预检与取锁后各查一次）。
+`install`、`reinstall`、`show` 三个命令共同的顺序（规格 §8）：严格解析全部参数（含取值校验）→ 检查 root → 快速预检 → 取锁（`install`/`reinstall` 取 L1 再 L3，`show` 只取 L3，最长等待 10 秒）→ 取锁后复查 → 执行。命令必须以 root 运行；`install`/`reinstall` 在快速预检与取锁后均检查订阅中心角色：角色为“不确定”时拒绝；独立节点机（“否”）与订阅中心（“是”）均允许部署，但在订阅中心本机部署时禁止使用 TCP 80/443（CLI 默认 `--port` 仍为 443，同机部署须显式传如 `--port 8443`；交互菜单 `sudo proxyctl node` 默认 `8443` 并在确认前拒绝 80/443；历史 80/443 实例禁止在订阅中心上重装）。
 
-- 快速预检发生在取锁**之前**：`install` 检查 OS/架构/systemd、实例状态（必须未安装）、磁盘空间、`listen_port` 可绑定、选定 `selfcheck_port`、ufw 告警、§9.1 dest 探测；`reinstall` 检查参数配对、OS/架构/systemd、实例状态是否是两个允许来源之一。预检不修改任何东西，失败返回 1，且不取锁。
-- 取锁后只按规格 §8 的复查表复查：`install` 复查实例状态、目标路径冲突、`listen_port` 与 `selfcheck_port` 仍可绑定（不重复 dest 探测）；`reinstall` 复查实例状态（来源可能变化）；来源为“已卸载但保留身份”时再复查 `listen_port`，任何来源下 `selfcheck_port` 不可绑定都按下文规则重选。复查失败同样返回 1。
+- 快速预检发生在取锁**之前**：`install` 检查角色（`StatusUncertain` 拒绝；订阅中心本机禁止 80/443）、OS/架构/systemd、实例状态（必须未安装）、磁盘空间、`listen_port` 可绑定、选定 `selfcheck_port`、ufw 告警、§9.1 dest 探测；`reinstall` 检查角色、参数配对、OS/架构/systemd、实例状态是否是两个允许来源之一，并在订阅中心上校验可信 `instance.json.listen_port`（80/443 或不可读均阻断重装）。预检不修改任何东西，失败返回 1，且不取锁。
+- 取锁后只按规格 §8 的复查表复查：`install` 复查角色与订阅中心 80/443 端口互斥、实例状态、目标路径冲突、`listen_port` 与 `selfcheck_port` 仍可绑定（不重复 dest 探测）；`reinstall` 复查角色、在订阅中心上对“已安装”与“已卸载但保留身份”两种来源均复查可信 `instance.json.listen_port`（80/443 或不可读均拒绝）、实例状态（来源可能变化）；来源为“已卸载但保留身份”时再复查 `listen_port`，任何来源下 `selfcheck_port` 不可绑定都按下文规则重选。复查失败同样返回 1。
 - 参数取值错误（例如 `--port 70000`、IPv6 `--server`、IP 形式的 `--sni`、非法或以 `-` 开头的 `--name`）在解析阶段就返回 2，早于 root 检查、加锁和任何网络请求。
 
 ### `sudo proxyctl node service install --name NAME --server ADDR [--port PORT] [--sni SNI]`
@@ -38,6 +38,7 @@
 - 已卸载但保留身份：先输出一行 `#` 注释说明服务未运行，再输出可执行的 `disable` 命令，附一条整行注释的备选 `remove` 命令。
 - manifest 记录的 sing-box 版本与本机 `proxyctl` 编译期固定值不同（例如执行过 `bootstrap-node.sh --upgrade` 之后）：stderr 提示执行 `reinstall`，stdout 不受影响。
 - 实例处于“未安装”“未完成事务”“不一致”时返回 1，不输出任何命令。
+- 所有 6 个替换 `/usr/local/bin/proxyctl` 的脚本入口（`install-proxy.sh install/update/rollback`、`merge-nodes.sh`、`bootstrap-node.sh` 含 `--replace-proxyctl`、`bootstrap-node.sh --upgrade`）在本机存在 Reality 资产时，都会先以 15 秒硬超时运行候选二进制的 `node service show`（不传 `--type`）并复核角色、事务状态与资产指纹一致，任一不通过即中止且不覆盖线上二进制。
 
 ### `sudo proxyctl node service uninstall`（Task 8，规格 §8.4）
 
