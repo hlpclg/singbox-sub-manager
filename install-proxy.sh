@@ -83,6 +83,9 @@ CADDY_APT_BACKUP_FILES=()
 CADDY_APT_BOOTSTRAP_ORIGINALS=()
 CADDY_APT_BOOTSTRAP_FILES=()
 PROXYCTL_BIN="${PROXYCTL_BIN:-/usr/local/bin/proxyctl}"
+if [[ "$PROXYCTL_BIN" != */* ]]; then
+  PROXYCTL_BIN="./$PROXYCTL_BIN"
+fi
 PROXYCTL_REPOSITORY="${PROXYCTL_REPOSITORY:-hlpclg/singbox-sub-manager}"
 PROXYCTL_VERSION="${PROXYCTL_VERSION:-v0.11.0}"
 PROXYCTL_VALIDATED_BIN=""
@@ -1363,17 +1366,26 @@ install_proxyctl() {
   log "Installing proxyctl"
   PROXYCTL_VALIDATED_BIN=""
 
+  local bin_path="${PROXYCTL_BIN:-}"
+  if [[ -z "$bin_path" ]]; then
+    log_error "PROXYCTL_BIN must not be empty."
+    return 1
+  fi
+  if [[ "$bin_path" != */* ]]; then
+    bin_path="./$bin_path"
+  fi
+
   local existing_sha recorded_sha existing_ver
-  if [[ -x "$PROXYCTL_BIN" && -f "${PROXYCTL_BIN}.sha256" ]]; then
-    existing_sha="$(sha256_file "$PROXYCTL_BIN" 2>/dev/null || true)"
-    recorded_sha="$(tr -d '[:space:]' < "${PROXYCTL_BIN}.sha256")"
+  if [[ -x "$bin_path" && -f "${bin_path}.sha256" ]]; then
+    existing_sha="$(sha256_file "$bin_path" 2>/dev/null || true)"
+    recorded_sha="$(tr -d '[:space:]' < "${bin_path}.sha256")"
     if [[ -n "$existing_sha" && "$recorded_sha" == "$existing_sha" ]]; then
-      existing_ver="$("$PROXYCTL_BIN" version 6>&- 7>&- 8>&- 9>&- 2>/dev/null || true)"
+      existing_ver="$("$bin_path" version 6>&- 7>&- 8>&- 9>&- 2>/dev/null || true)"
     else
       existing_ver=""
     fi
-    if [[ "$existing_ver" == "$PROXYCTL_VERSION" ]] && "$PROXYCTL_BIN" monitor --help >/dev/null 2>&1 6>&- 7>&- 8>&- 9>&-; then
-      PROXYCTL_VALIDATED_BIN="$PROXYCTL_BIN"
+    if [[ "$existing_ver" == "$PROXYCTL_VERSION" ]] && "$bin_path" monitor --help >/dev/null 2>&1 6>&- 7>&- 8>&- 9>&-; then
+      PROXYCTL_VALIDATED_BIN="$bin_path"
       return 0
     fi
     log "Installed proxyctl cannot be reused; downloading a verified replacement."
@@ -1385,7 +1397,7 @@ install_proxyctl() {
     aarch64|arm64) arch="arm64" ;;
     *)
       PROXYCTL_VALIDATED_BIN=""
-      log_warn "Unsupported proxyctl architecture; using shell renderer."
+      log_error "Unsupported proxyctl architecture: $(uname -m)."
       return 1
       ;;
   esac
@@ -1399,7 +1411,7 @@ install_proxyctl() {
   if ! curl -fsSL "$url" -o "$tmp" 6>&- 7>&- 8>&- 9>&- || ! curl -fsSL "$chk_url" -o "$chk_tmp" 6>&- 7>&- 8>&- 9>&-; then
     rm -f "$tmp" "$chk_tmp"
     PROXYCTL_VALIDATED_BIN=""
-    log_warn "Failed to download proxyctl or checksums; using shell renderer."
+    log_error "Failed to download proxyctl or checksums."
     return 1
   fi
 
@@ -1408,13 +1420,13 @@ install_proxyctl() {
   if [[ "$expected_count" != "1" || -z "$expected_sha256" ]]; then
     rm -f "$tmp" "$chk_tmp"
     PROXYCTL_VALIDATED_BIN=""
-    log_warn "Checksum entry not found for $asset; using shell renderer."
+    log_error "Checksum entry not found for $asset."
     return 1
   fi
   if [[ "$(sha256_file "$tmp" 2>/dev/null || true)" != "$expected_sha256" ]]; then
     rm -f "$tmp" "$chk_tmp"
     PROXYCTL_VALIDATED_BIN=""
-    log_warn "proxyctl checksum mismatch; using shell renderer."
+    log_error "proxyctl checksum mismatch."
     return 1
   fi
   rm -f "$chk_tmp"
@@ -1425,35 +1437,35 @@ install_proxyctl() {
   if [[ "$ver_out" != "$PROXYCTL_VERSION" ]]; then
     rm -f "$tmp"
     PROXYCTL_VALIDATED_BIN=""
-    log_warn "Downloaded proxyctl binary version mismatch ('$ver_out' != '$PROXYCTL_VERSION'); using shell renderer."
+    log_error "Downloaded proxyctl binary version mismatch ('$ver_out' != '$PROXYCTL_VERSION')."
     return 1
   fi
   if ! "$tmp" monitor --help >/dev/null 2>&1 6>&- 7>&- 8>&- 9>&-; then
     rm -f "$tmp"
     PROXYCTL_VALIDATED_BIN=""
-    log_warn "Downloaded proxyctl does not support monitor; using shell renderer."
+    log_error "Downloaded proxyctl does not support monitor."
     return 1
   fi
 
   if ! compat_check_reality_candidate "$tmp" install; then
     rm -f "$tmp"
-    die "Candidate proxyctl failed Reality compatibility check; installation aborted without replacing $PROXYCTL_BIN."
+    die "Candidate proxyctl failed Reality compatibility check; installation aborted without replacing $bin_path."
   fi
 
   local bin_dir bin_tmp sidecar_tmp
-  bin_dir="$(dirname "$PROXYCTL_BIN")"
+  bin_dir="$(dirname "$bin_path")"
   install -d -m 0755 "$bin_dir"
   bin_tmp="$(mktemp "$bin_dir/.proxyctl.tmp.XXXXXX")"
   sidecar_tmp="$(mktemp "$bin_dir/.proxyctl.sha256.tmp.XXXXXX")"
   install -m 0755 "$tmp" "$bin_tmp"
   printf '%s\n' "$expected_sha256" > "$sidecar_tmp"
   chmod 0644 "$sidecar_tmp"
-  mv -f "$bin_tmp" "$PROXYCTL_BIN"
-  mv -f "$sidecar_tmp" "${PROXYCTL_BIN}.sha256"
+  mv -f "$bin_tmp" "$bin_path"
+  mv -f "$sidecar_tmp" "${bin_path}.sha256"
   release_reality_lock
   rm -f "$tmp"
   hash -r 2>/dev/null || true
-  PROXYCTL_VALIDATED_BIN="$PROXYCTL_BIN"
+  PROXYCTL_VALIDATED_BIN="$bin_path"
   return 0
 }
 
@@ -1462,79 +1474,6 @@ trim() {
   value="${value#"${value%%[![:space:]]*}"}"
   value="${value%"${value##*[![:space:]]}"}"
   printf '%s' "$value"
-}
-
-yaml_quote() {
-  local value="$1"
-  if [[ "$value" =~ [[:cntrl:]] ]]; then
-    die "Invalid configuration value: contains control characters."
-  fi
-  value="${value//\\/\\\\}"
-  value="${value//\"/\\\"}"
-  printf '"%s"' "$value"
-}
-
-contains_control_chars() {
-  local value="$1"
-  [[ "$value" == *$'\n'* || "$value" == *$'\r'* || "$value" == *$'\t'* ]]
-}
-
-url_encode_component() {
-  local value="$1"
-  local i char hex
-  local LC_ALL=C
-
-  for ((i = 0; i < ${#value}; i++)); do
-    char="${value:i:1}"
-    case "$char" in
-      [A-Za-z0-9.~_-]) printf '%s' "$char" ;;
-      *) printf -v hex '%02X' "'$char"; printf '%%%s' "$hex" ;;
-    esac
-  done
-}
-
-validate_node_fields() {
-  local line_no="$1"
-  local name="$2"
-  local server="$3"
-  local port="$4"
-  local password="$5"
-  local obfs_password="$6"
-  local sni="$7"
-
-  for value in "$name" "$server" "$port" "$password" "$obfs_password" "$sni"; do
-    if contains_control_chars "$value"; then
-      die "nodes.conf line $line_no: control characters are not allowed"
-    fi
-  done
-
-  if [[ -z "$name" || -z "$server" || -z "$port" || -z "$password" || -z "$obfs_password" || -z "$sni" ]]; then
-    die "nodes.conf line $line_no: empty field"
-  fi
-
-  case "$name" in
-    DIRECT|自动选择|节点选择)
-      die "nodes.conf line $line_no: reserved node name: $name"
-      ;;
-    *"|"*)
-      die "nodes.conf line $line_no: node name cannot contain pipe character"
-      ;;
-  esac
-
-  if [[ "$server" == *" "* || "$server" == *"/"* || "$server" == *":"* || "$server" == *"|"* ]]; then
-    die "nodes.conf line $line_no: server contains invalid characters"
-  fi
-
-  if [[ "$sni" == *" "* || "$sni" == *"/"* || "$sni" == *":"* || "$sni" == *"|"* ]]; then
-    die "nodes.conf line $line_no: sni contains invalid characters"
-  fi
-
-  if [[ ! "$port" =~ ^[0-9]+$ || "$port" -lt 1 || "$port" -gt 65535 ]]; then
-    die "nodes.conf line $line_no: invalid port"
-  fi
-  if [[ "$password" == *CHANGE_ME* || "$obfs_password" == *CHANGE_ME* ]]; then
-    die "nodes.conf line $line_no: replace placeholder secrets"
-  fi
 }
 
 # nodes_conf_is_sectioned reports (via exit status) whether $1's first
@@ -1553,263 +1492,21 @@ nodes_conf_is_sectioned() {
   return 1
 }
 
-write_subscriptions_with_shell() {
-  local nodes_file="$1"
-  local output_dir="$2"
-  local clash_tmp sr_tmp line line_no
-  local name server port password obfs_password sni extra
-  local node_count=0 seen_nodes=$'\n'
-
-  mkdir -p "$output_dir"
-  clash_tmp="$(mktemp "$output_dir/.clash.yaml.tmp.XXXXXX")"
-  sr_tmp="$(mktemp "$output_dir/.sr.txt.tmp.XXXXXX")"
-
-  cat > "$clash_tmp" <<'EOF'
-mixed-port: 7890
-allow-lan: false
-mode: rule
-log-level: info
-ipv6: false
-
-tun:
-  enable: true
-  stack: mixed
-  auto-route: true
-  auto-redirect: true
-  strict-route: true
-  mtu: 1400
-  dns-hijack:
-    - any:53
-
-dns:
-  enable: true
-  ipv6: false
-  enhanced-mode: fake-ip
-  fake-ip-range: 198.18.0.1/16
-  nameserver:
-    - https://dns.alidns.com/dns-query
-    - https://doh.pub/dns-query
-  fallback:
-    - https://1.1.1.1/dns-query
-    - https://8.8.8.8/dns-query
-  proxy-server-nameserver:
-    - https://1.1.1.1/dns-query
-    - https://8.8.8.8/dns-query
-  fake-ip-filter:
-    - "*.lan"
-    - "*.local"
-    - "*.msftconnecttest.com"
-    - "*.msftncsi.com"
-
-proxies:
-EOF
-
-  line_no=0
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line_no=$((line_no + 1))
-    line="$(trim "$line")"
-    [[ -z "$line" || "$line" == \#* ]] && continue
-
-    IFS='|' read -r name server port password obfs_password sni extra <<< "$line"
-    if [[ -n "${extra:-}" ]]; then
-      die "nodes.conf line $line_no: expected 6 fields"
-    fi
-    name="$(trim "$name")"
-    server="$(trim "$server")"
-    port="$(trim "$port")"
-    password="$(trim "$password")"
-    obfs_password="$(trim "$obfs_password")"
-    sni="$(trim "$sni")"
-    validate_node_fields "$line_no" "$name" "$server" "$port" "$password" "$obfs_password" "$sni"
-    if [[ "$seen_nodes" == *$'\n'"$name"$'\n'* ]]; then
-      die "nodes.conf line $line_no: duplicate node name $name"
-    fi
-    seen_nodes+="$name"$'\n'
-    node_count=$((node_count + 1))
-
-    {
-      printf '  - name: %s\n' "$(yaml_quote "$name")"
-      printf '    type: hysteria2\n'
-      printf '    server: %s\n' "$(yaml_quote "$server")"
-      printf '    port: %s\n' "$port"
-      printf '    password: %s\n' "$(yaml_quote "$password")"
-      printf '    obfs: salamander\n'
-      printf '    obfs-password: %s\n' "$(yaml_quote "$obfs_password")"
-      printf '    sni: %s\n' "$(yaml_quote "$sni")"
-      printf '    skip-cert-verify: true\n'
-      printf '    alpn: [h3]\n'
-    } >> "$clash_tmp"
-
-    {
-      printf 'hysteria2://%s@%s:%s/?sni=%s&insecure=1&obfs=salamander&obfs-password=%s#%s\n' \
-        "$(url_encode_component "$password")" \
-        "$server" \
-        "$port" \
-        "$(url_encode_component "$sni")" \
-        "$(url_encode_component "$obfs_password")" \
-        "$(url_encode_component "$name")"
-    } >> "$sr_tmp"
-  done < "$nodes_file"
-
-  if [[ "$node_count" -eq 0 ]]; then
-    die "nodes.conf has no nodes"
-  fi
-
-  cat >> "$clash_tmp" <<'EOF'
-
-proxy-groups:
-  - name: 节点选择
-    type: select
-    proxies:
-      - 自动选择
-EOF
-
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="$(trim "$line")"
-    [[ -z "$line" || "$line" == \#* ]] && continue
-    IFS='|' read -r name _ <<< "$line"
-    name="$(trim "$name")"
-    printf '      - %s\n' "$(yaml_quote "$name")" >> "$clash_tmp"
-  done < "$nodes_file"
-
-  cat >> "$clash_tmp" <<'EOF'
-      - DIRECT
-
-  - name: 自动选择
-    type: url-test
-    url: http://www.gstatic.com/generate_204
-    interval: 300
-    tolerance: 50
-    proxies:
-EOF
-
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="$(trim "$line")"
-    [[ -z "$line" || "$line" == \#* ]] && continue
-    IFS='|' read -r name _ <<< "$line"
-    name="$(trim "$name")"
-    printf '      - %s\n' "$(yaml_quote "$name")" >> "$clash_tmp"
-  done < "$nodes_file"
-
-  cat >> "$clash_tmp" <<'EOF'
-
-rule-providers:
-  private:
-    type: http
-    behavior: domain
-    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/private.yaml
-    path: ./ruleset/private.yaml
-    interval: 86400
-  cn:
-    type: http
-    behavior: domain
-    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.yaml
-    path: ./ruleset/cn.yaml
-    interval: 86400
-  geolocation-cn:
-    type: http
-    behavior: domain
-    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/geolocation-cn.yaml
-    path: ./ruleset/geolocation-cn.yaml
-    interval: 86400
-  geolocation-not-cn:
-    type: http
-    behavior: domain
-    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/geolocation-!cn.yaml
-    path: ./ruleset/geolocation-not-cn.yaml
-    interval: 86400
-  google:
-    type: http
-    behavior: domain
-    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/google.yaml
-    path: ./ruleset/google.yaml
-    interval: 86400
-  openai:
-    type: http
-    behavior: domain
-    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/openai.yaml
-    path: ./ruleset/openai.yaml
-    interval: 86400
-  anthropic:
-    type: http
-    behavior: domain
-    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/anthropic.yaml
-    path: ./ruleset/anthropic.yaml
-    interval: 86400
-  github:
-    type: http
-    behavior: domain
-    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/github.yaml
-    path: ./ruleset/github.yaml
-    interval: 86400
-  apple-cn:
-    type: http
-    behavior: domain
-    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/apple-cn.yaml
-    path: ./ruleset/apple-cn.yaml
-    interval: 86400
-
-rules:
-  - DOMAIN,play.googleapis.com,节点选择
-  - DOMAIN,android.clients.google.com,节点选择
-  - DOMAIN,android.googleapis.com,节点选择
-  - DOMAIN-SUFFIX,play.google.com,节点选择
-  - DOMAIN-SUFFIX,googleplay.com,节点选择
-  - DOMAIN-SUFFIX,googleapis.com,节点选择
-  - DOMAIN-SUFFIX,googleapis.cn,节点选择
-  - DOMAIN-SUFFIX,gvt1.com,节点选择
-  - DOMAIN-SUFFIX,gvt2.com,节点选择
-  - DOMAIN-SUFFIX,ggpht.com,节点选择
-  - DOMAIN-SUFFIX,googleusercontent.com,节点选择
-  - DOMAIN-SUFFIX,googleusercontent.cn,节点选择
-  - DOMAIN-SUFFIX,android.com,节点选择
-  - DOMAIN-SUFFIX,google.com,节点选择
-  - DOMAIN-SUFFIX,chatgpt.com,节点选择
-  - DOMAIN-SUFFIX,openai.com,节点选择
-  - DOMAIN-SUFFIX,oaistatic.com,节点选择
-  - DOMAIN-SUFFIX,oaiusercontent.com,节点选择
-  - DOMAIN-SUFFIX,anthropic.com,节点选择
-  - DOMAIN-SUFFIX,claude.ai,节点选择
-  - DOMAIN-SUFFIX,github.com,节点选择
-  - DOMAIN-SUFFIX,githubusercontent.com,节点选择
-  - RULE-SET,google,节点选择
-  - RULE-SET,openai,节点选择
-  - RULE-SET,anthropic,节点选择
-  - RULE-SET,github,节点选择
-  - RULE-SET,private,DIRECT
-  - RULE-SET,apple-cn,DIRECT
-  - RULE-SET,cn,DIRECT
-  - RULE-SET,geolocation-cn,DIRECT
-  - RULE-SET,geolocation-not-cn,节点选择
-  - GEOIP,CN,DIRECT
-  - MATCH,节点选择
-EOF
-
-  mv "$clash_tmp" "$output_dir/clash.yaml"
-  mv "$sr_tmp" "$output_dir/sr.txt"
-  chmod 0644 "$output_dir/clash.yaml" "$output_dir/sr.txt"
-  log "Generated $node_count node subscription files with shell renderer (no service policy groups)"
-}
-
 run_proxyctl_merge() {
   local nodes_file="$1"
   local output_dir="$2"
 
-  if [[ -n "$PROXYCTL_VALIDATED_BIN" && -x "$PROXYCTL_VALIDATED_BIN" ]]; then
-    local handoff_mode
-    handoff_mode="$(probe_proxyctl_fd_handoff "$PROXYCTL_VALIDATED_BIN" merge)" || \
-      die "Cannot probe proxyctl merge fd-handoff capability; refusing to run."
-    if [[ "$handoff_mode" == "supported" ]]; then
-      "$PROXYCTL_VALIDATED_BIN" merge --l1-fd=9 --l2-fd=8 --nodes "$nodes_file" --output "$output_dir"
-    else
-      "$PROXYCTL_VALIDATED_BIN" merge --nodes "$nodes_file" --output "$output_dir" 8>&- 9>&-
-    fi
+  if [[ -z "${PROXYCTL_VALIDATED_BIN:-}" || "$PROXYCTL_VALIDATED_BIN" != */* || ! -x "$PROXYCTL_VALIDATED_BIN" ]]; then
+    die "Validated proxyctl binary is unavailable; refusing to render subscriptions."
+  fi
+
+  local handoff_mode
+  handoff_mode="$(probe_proxyctl_fd_handoff "$PROXYCTL_VALIDATED_BIN" merge)" || \
+    die "Cannot probe proxyctl merge fd-handoff capability; refusing to run."
+  if [[ "$handoff_mode" == "supported" ]]; then
+    "$PROXYCTL_VALIDATED_BIN" merge --l1-fd=9 --l2-fd=8 --nodes "$nodes_file" --output "$output_dir"
   else
-    if nodes_conf_is_sectioned "$nodes_file"; then
-      die "nodes.conf is in sectioned format; the shell fallback renderer only supports legacy Hysteria2 format. Install a validated proxyctl binary and re-run merge."
-    fi
-    log_warn "Validated proxyctl unavailable; falling back to shell renderer (no service policy groups). Install proxyctl ${PROXYCTL_VERSION} and re-run merge to regenerate the full subscription."
-    write_subscriptions_with_shell "$nodes_file" "$output_dir"
+    "$PROXYCTL_VALIDATED_BIN" merge --nodes "$nodes_file" --output "$output_dir" 8>&- 9>&-
   fi
 }
 
@@ -2490,8 +2187,15 @@ restore_binary_pair() {
 }
 
 restore_config_snapshot() {
-  local snapshot="$1" handoff_mode="" timeout_cmd rc=0 prev_int prev_term
-  if ! handoff_mode="$(probe_proxyctl_fd_handoff "$PROXYCTL_BIN" restore)"; then
+  local snapshot="$1" handoff_mode="" timeout_cmd rc=0 prev_int prev_term bin_path="${PROXYCTL_BIN:-}"
+  if [[ -z "$bin_path" ]]; then
+    log_error "PROXYCTL_BIN must not be empty."
+    return 1
+  fi
+  if [[ "$bin_path" != */* ]]; then
+    bin_path="./$bin_path"
+  fi
+  if ! handoff_mode="$(probe_proxyctl_fd_handoff "$bin_path" restore)"; then
     log_error "Cannot probe proxyctl restore fd-handoff capability; refusing to restore."
     return 1
   fi
@@ -2514,11 +2218,11 @@ restore_config_snapshot() {
   if [[ "$handoff_mode" == "supported" ]]; then
     # shellcheck disable=SC2016
     setsid --wait sh -c 'printf "%s\n" "$$" > "$1"; shift; exec "$@"' _ "$ACTIVE_PGID_FILE" \
-      "$timeout_cmd" -s KILL "$RESTORE_TIMEOUT" "$PROXYCTL_BIN" restore --l1-fd=9 "$snapshot" 6>&- 7>&- 8>&- </dev/null &
+      "$timeout_cmd" -s KILL "$RESTORE_TIMEOUT" "$bin_path" restore --l1-fd=9 "$snapshot" 6>&- 7>&- 8>&- </dev/null &
   else
     # shellcheck disable=SC2016
     setsid --wait sh -c 'printf "%s\n" "$$" > "$1"; shift; exec "$@"' _ "$ACTIVE_PGID_FILE" \
-      "$timeout_cmd" -s KILL "$RESTORE_TIMEOUT" "$PROXYCTL_BIN" restore "$snapshot" 6>&- 7>&- 8>&- 9>&- </dev/null &
+      "$timeout_cmd" -s KILL "$RESTORE_TIMEOUT" "$bin_path" restore "$snapshot" 6>&- 7>&- 8>&- 9>&- </dev/null &
   fi
   ACTIVE_BG_PGID=$!
   [[ "$had_monitor" -eq 1 ]] && set -m
@@ -2588,6 +2292,12 @@ cmd_update() {
   local arch_name asset url chk_url bin_tmp chk_tmp expected_sha256 expected_count
   local prev_bin_sha prev_side_sha sidecar_tmp after_snap cand_ver
 
+  if [[ -z "${PROXYCTL_BIN:-}" ]]; then
+    die "PROXYCTL_BIN must not be empty."
+  fi
+  if [[ "$PROXYCTL_BIN" != */* ]]; then
+    PROXYCTL_BIN="./$PROXYCTL_BIN"
+  fi
   [[ -f "$PROXYCTL_BIN" && ! -L "$PROXYCTL_BIN" && -x "$PROXYCTL_BIN" ]] || die "No executable regular proxyctl at $PROXYCTL_BIN. Run the installer first."
   [[ -f "${PROXYCTL_BIN}.sha256" && ! -L "${PROXYCTL_BIN}.sha256" ]] || die "Missing regular ${PROXYCTL_BIN}.sha256; refusing to upgrade without a verifiable rollback copy."
 

@@ -68,12 +68,18 @@ HARNESS="$TEST_DIR/harness.sh"
             check_reality_cohost_guard check_hy2_cohost_guard reject_if_incompatible_host \
             run_service_show_check run_reality_show_check run_hy2_show_check compat_check_reality_candidate \
             probe_proxyctl_fd_handoff \
-            trim yaml_quote contains_control_chars url_encode_component validate_node_fields nodes_conf_is_sectioned write_subscriptions_with_shell install_proxyctl run_proxyctl_merge; do
+            trim nodes_conf_is_sectioned nodes_conf_has_enabled_nodes install_proxyctl run_proxyctl_merge; do
     extract_function "$fn"
   done
 } > "$HARNESS"
 
 grep -q '^sha256_file()' "$HARNESS" || { echo "production sha256_file function is missing" >&2; exit 1; }
+for removed_fn in write_subscriptions_with_shell yaml_quote contains_control_chars url_encode_component validate_node_fields; do
+  if grep -Eq "^${removed_fn}\\(\\)" "$REPO_ROOT/install-proxy.sh"; then
+    echo "deprecated shell renderer function still exists in install-proxy.sh: $removed_fn" >&2
+    exit 1
+  fi
+done
 
 # Exercise the production OS check with the same VERSION_ID Ubuntu uses
 # for its LTS point releases.
@@ -181,7 +187,10 @@ run_install_case() {
     export -f curl sha256_file_test
     # shellcheck disable=SC1090
     source "$HARNESS"
-    install_proxyctl || true
+    INSTALL_STATUS=0
+    install_proxyctl 2>"$case_dir/install.err" || INSTALL_STATUS=$?
+    cat "$case_dir/install.err" >&2
+    export INSTALL_STATUS
     "$verify_fn"
   )
   echo "$name PASSED"
@@ -191,6 +200,7 @@ setup_valid_download() {
   make_proxyctl "$DOWNLOAD_BINARY" v0.2.2 "$CASE_DIR/good.marker" fixed-download
 }
 verify_valid_download() {
+  [[ "$INSTALL_STATUS" -eq 0 ]]
   [[ -x "$PROXYCTL_BIN" ]]
   [[ -f "${PROXYCTL_BIN}.sha256" ]]
   [[ "$(cat "${PROXYCTL_BIN}.sha256")" == "$(sha256_file_test "$PROXYCTL_BIN")" ]]
@@ -200,6 +210,7 @@ verify_valid_download() {
   grep -Fxq fixed-download "$CASE_DIR/good.marker"
   [[ ! -e "$CASE_DIR/evil.marker" ]]
   grep -Fq 'generated-by: fixed-download' "$CASE_DIR/out/clash.yaml"
+  grep -Fxq 'fixed-download' "$CASE_DIR/out/sr.txt"
 }
 run_install_case valid-download setup_valid_download verify_valid_download
 
@@ -209,9 +220,12 @@ setup_valid_existing() {
   CURL_MODE=404
 }
 verify_valid_existing() {
+  [[ "$INSTALL_STATUS" -eq 0 ]]
   [[ "$PROXYCTL_VALIDATED_BIN" == "$PROXYCTL_BIN" ]]
   run_proxyctl_merge "$NODES_CONF" "$CASE_DIR/out"
   grep -Fxq fixed-existing "$CASE_DIR/good.marker"
+  grep -Fq 'generated-by: fixed-existing' "$CASE_DIR/out/clash.yaml"
+  grep -Fxq 'fixed-existing' "$CASE_DIR/out/sr.txt"
 }
 run_install_case valid-existing setup_valid_existing verify_valid_existing
 
@@ -250,30 +264,93 @@ verify_path_binary_ignored() {
 }
 run_install_case path-binary-ignored setup_path_binary_ignored verify_path_binary_ignored
 
+SECTIONED_NODES_CONF="$TEST_DIR/sectioned-nodes.conf"
+printf '%s\n' '[Node1]' 'TYPE=vless-reality' 'SERVER=1.2.3.4' 'PORT=443' \
+  'UUID=12345678-1234-1234-1234-123456789abc' \
+  'PUBLIC_KEY=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8' \
+  'SNI=example.com' > "$SECTIONED_NODES_CONF"
+
+assert_merge_refused_without_mutation() {
+  local nodes_file="$1"
+  local base_name absent_dir existing_dir
+  base_name="$(basename "$nodes_file")"
+  absent_dir="$CASE_DIR/out-absent-$base_name"
+  existing_dir="$CASE_DIR/out-existing-$base_name"
+  mkdir -p "$absent_dir" "$existing_dir"
+  printf 'keep-clash\n' > "$existing_dir/clash.yaml"
+  printf 'keep-sr\n' > "$existing_dir/sr.txt"
+
+  local merge_out rc
+  set +e
+  merge_out="$(run_proxyctl_merge "$nodes_file" "$absent_dir" 2>&1)"
+  rc=$?
+  set -e
+  [[ "$rc" -eq 1 ]] || { echo "expected exit 1 for $nodes_file (absent), got $rc: $merge_out" >&2; exit 1; }
+  [[ ! -e "$absent_dir/clash.yaml" && ! -e "$absent_dir/sr.txt" ]] || { echo "absent subscription files must not be created for $nodes_file" >&2; exit 1; }
+  grep -Fq 'Validated proxyctl binary is unavailable' <<<"$merge_out" || { echo "unexpected error for $nodes_file: $merge_out" >&2; exit 1; }
+  if grep -Fq 'no service policy groups' <<<"$merge_out"; then
+    echo "unexpected shell renderer output for $nodes_file: $merge_out" >&2
+    exit 1
+  fi
+  if grep -Fq 'shell fallback renderer' <<<"$merge_out"; then
+    echo "unexpected shell fallback message for $nodes_file: $merge_out" >&2
+    exit 1
+  fi
+
+  set +e
+  merge_out="$(run_proxyctl_merge "$nodes_file" "$existing_dir" 2>&1)"
+  rc=$?
+  set -e
+  [[ "$rc" -eq 1 ]] || { echo "expected exit 1 for $nodes_file (existing), got $rc: $merge_out" >&2; exit 1; }
+  [[ "$(cat "$existing_dir/clash.yaml")" == "keep-clash" ]] || { echo "existing clash.yaml was mutated" >&2; exit 1; }
+  [[ "$(cat "$existing_dir/sr.txt")" == "keep-sr" ]] || { echo "existing sr.txt was mutated" >&2; exit 1; }
+}
+
 setup_wrong_download_version() {
   make_proxyctl "$DOWNLOAD_BINARY" v0.1.0 "$CASE_DIR/wrong.marker" wrong-download
 }
-verify_shell_fallback() {
+verify_no_fallback_base() {
+  local expected_err="$1"
+  [[ "$INSTALL_STATUS" -ne 0 ]] || { echo "expected install_proxyctl to fail" >&2; exit 1; }
   [[ -z "$PROXYCTL_VALIDATED_BIN" ]]
-  local fallback_output
-  fallback_output="$(run_proxyctl_merge "$NODES_CONF" "$CASE_DIR/out" 2>&1)"
-  [[ -s "$CASE_DIR/out/clash.yaml" ]]
-  [[ -s "$CASE_DIR/out/sr.txt" ]]
-  grep -Fq 'no service policy groups' <<<"$fallback_output"
+  if grep -Fq 'using shell renderer' "$CASE_DIR/install.err"; then
+    echo "stale shell renderer message in install.err: $(cat "$CASE_DIR/install.err")" >&2
+    exit 1
+  fi
+  grep -Fq "$expected_err" "$CASE_DIR/install.err" || { echo "expected '$expected_err' in install.err, got: $(cat "$CASE_DIR/install.err")" >&2; exit 1; }
+  assert_merge_refused_without_mutation "$NODES_CONF"
+  assert_merge_refused_without_mutation "$SECTIONED_NODES_CONF"
 }
-run_install_case wrong-download-version setup_wrong_download_version verify_shell_fallback
+verify_wrong_download_version() {
+  verify_no_fallback_base 'version mismatch'
+}
+run_install_case wrong-download-version setup_wrong_download_version verify_wrong_download_version
 
 setup_checksum_mismatch() {
   make_proxyctl "$DOWNLOAD_BINARY" v0.2.2 "$CASE_DIR/wrong.marker" wrong-checksum
   CHECKSUM_MODE=bad
 }
-run_install_case checksum-mismatch setup_checksum_mismatch verify_shell_fallback
+verify_checksum_mismatch() {
+  verify_no_fallback_base 'checksum mismatch'
+}
+run_install_case checksum-mismatch setup_checksum_mismatch verify_checksum_mismatch
 
 setup_http_404() {
   make_proxyctl "$DOWNLOAD_BINARY" v0.2.2 "$CASE_DIR/unreachable.marker" unreachable
   CURL_MODE=404
 }
-run_install_case http-404 setup_http_404 verify_shell_fallback
+verify_http_404() {
+  verify_no_fallback_base 'Failed to download proxyctl or checksums'
+}
+run_install_case http-404 setup_http_404 verify_http_404
+
+setup_no_monitor_support() {
+  make_evil_proxyctl "$DOWNLOAD_BINARY" "$CASE_DIR/nomon.marker"
+}
+verify_no_monitor_support() {
+  verify_no_fallback_base 'does not support monitor'
+}
+run_install_case no-monitor-support setup_no_monitor_support verify_no_monitor_support
 
 setup_download_failure_with_evil_path() {
   make_evil_proxyctl "$CASE_DIR/path/proxyctl" "$CASE_DIR/evil.marker"
@@ -281,10 +358,101 @@ setup_download_failure_with_evil_path() {
   CURL_MODE=404
 }
 verify_download_failure_with_evil_path() {
-  verify_shell_fallback
+  verify_no_fallback_base 'Failed to download proxyctl or checksums'
   [[ ! -e "$CASE_DIR/evil.marker" ]]
 }
 run_install_case download-failure-ignores-path setup_download_failure_with_evil_path verify_download_failure_with_evil_path
+
+setup_validated_bin_vanished() {
+  make_proxyctl "$PROXYCTL_BIN" v0.2.2 "$CASE_DIR/good.marker" fixed-existing
+  sha256_file_test "$PROXYCTL_BIN" > "${PROXYCTL_BIN}.sha256"
+  CURL_MODE=404
+}
+verify_validated_bin_vanished() {
+  [[ "$INSTALL_STATUS" -eq 0 ]]
+  [[ "$PROXYCTL_VALIDATED_BIN" == "$PROXYCTL_BIN" ]]
+  rm -f "$PROXYCTL_BIN"
+  assert_merge_refused_without_mutation "$NODES_CONF"
+  assert_merge_refused_without_mutation "$SECTIONED_NODES_CONF"
+}
+run_install_case validated-bin-vanished setup_validated_bin_vanished verify_validated_bin_vanished
+
+setup_validated_bin_not_executable() {
+  make_proxyctl "$PROXYCTL_BIN" v0.2.2 "$CASE_DIR/good.marker" fixed-existing
+  sha256_file_test "$PROXYCTL_BIN" > "${PROXYCTL_BIN}.sha256"
+  CURL_MODE=404
+}
+verify_validated_bin_not_executable() {
+  [[ "$INSTALL_STATUS" -eq 0 ]]
+  [[ "$PROXYCTL_VALIDATED_BIN" == "$PROXYCTL_BIN" ]]
+  chmod 0644 "$PROXYCTL_BIN"
+  assert_merge_refused_without_mutation "$NODES_CONF"
+  assert_merge_refused_without_mutation "$SECTIONED_NODES_CONF"
+}
+run_install_case validated-bin-not-executable setup_validated_bin_not_executable verify_validated_bin_not_executable
+
+setup_bare_proxyctl_bin_existing() {
+  mkdir -p "$CASE_DIR/work"
+  make_proxyctl "$CASE_DIR/work/proxyctl" v0.2.2 "$CASE_DIR/good.marker" fixed-bare-existing
+  sha256_file_test "$CASE_DIR/work/proxyctl" > "$CASE_DIR/work/proxyctl.sha256"
+  make_proxyctl "$CASE_DIR/path/proxyctl" v0.2.2 "$CASE_DIR/evil.marker" evil-path
+  cd "$CASE_DIR/work" || exit 1
+  PROXYCTL_BIN="proxyctl"
+  CURL_MODE=404
+}
+verify_bare_proxyctl_bin_existing() {
+  [[ "$INSTALL_STATUS" -eq 0 ]]
+  [[ "$PROXYCTL_VALIDATED_BIN" == "./proxyctl" ]]
+  [[ ! -e "$CASE_DIR/evil.marker" ]]
+  run_proxyctl_merge "$NODES_CONF" "$CASE_DIR/out"
+  [[ ! -e "$CASE_DIR/evil.marker" ]]
+  grep -Fxq fixed-bare-existing "$CASE_DIR/good.marker"
+  grep -Fq 'generated-by: fixed-bare-existing' "$CASE_DIR/out/clash.yaml"
+  grep -Fxq 'fixed-bare-existing' "$CASE_DIR/out/sr.txt"
+}
+run_install_case bare-proxyctl-bin-existing-ignores-path setup_bare_proxyctl_bin_existing verify_bare_proxyctl_bin_existing
+
+setup_bare_proxyctl_bin_download() {
+  mkdir -p "$CASE_DIR/work"
+  make_proxyctl "$DOWNLOAD_BINARY" v0.2.2 "$CASE_DIR/good.marker" fixed-bare-download
+  make_proxyctl "$CASE_DIR/path/proxyctl" v0.2.2 "$CASE_DIR/evil.marker" evil-path
+  cd "$CASE_DIR/work" || exit 1
+  PROXYCTL_BIN="proxyctl"
+}
+verify_bare_proxyctl_bin_download() {
+  [[ "$INSTALL_STATUS" -eq 0 ]]
+  [[ "$PROXYCTL_VALIDATED_BIN" == "./proxyctl" ]]
+  [[ -x "./proxyctl" && -f "./proxyctl.sha256" ]]
+  [[ "$(cat "./proxyctl.sha256")" == "$(sha256_file_test "./proxyctl")" ]]
+  [[ ! -e "$CASE_DIR/evil.marker" ]]
+  run_proxyctl_merge "$NODES_CONF" "$CASE_DIR/out"
+  [[ ! -e "$CASE_DIR/evil.marker" ]]
+  grep -Fxq fixed-bare-download "$CASE_DIR/good.marker"
+  grep -Fq 'generated-by: fixed-bare-download' "$CASE_DIR/out/clash.yaml"
+  grep -Fxq 'fixed-bare-download' "$CASE_DIR/out/sr.txt"
+}
+run_install_case bare-proxyctl-bin-download-ignores-path setup_bare_proxyctl_bin_download verify_bare_proxyctl_bin_download
+
+# run_proxyctl_merge rejects a bare (pathless) PROXYCTL_VALIDATED_BIN even if ./proxyctl and PATH/proxyctl exist.
+(
+  bare_case="$TEST_DIR/bare-validated-bin-rejected"
+  mkdir -p "$bare_case/work" "$bare_case/path"
+  make_proxyctl "$bare_case/work/proxyctl" v0.2.2 "$bare_case/good.marker" local-bare
+  make_proxyctl "$bare_case/path/proxyctl" v0.2.2 "$bare_case/evil.marker" evil-path
+  export CASE_DIR="$bare_case"
+  export PATH="$bare_case/path:$PATH"
+  export PROXYCTL_BIN="proxyctl"
+  export PROXYCTL_VERSION="v0.2.2"
+  export PROXYCTL_VALIDATED_BIN="proxyctl"
+  cd "$bare_case/work" || exit 1
+  # shellcheck disable=SC1090
+  source "$HARNESS"
+  assert_merge_refused_without_mutation "$NODES_CONF"
+  assert_merge_refused_without_mutation "$SECTIONED_NODES_CONF"
+  [[ ! -e "$bare_case/evil.marker" ]] || { echo "evil PATH binary was executed for bare PROXYCTL_VALIDATED_BIN" >&2; exit 1; }
+  [[ ! -e "$bare_case/good.marker" ]] || { echo "unvalidated bare local binary was executed" >&2; exit 1; }
+)
+echo "run_proxyctl_merge-rejects-bare-validated-bin PASSED"
 
 # Execute merge-nodes.sh as a separate process with only an evil PATH proxyctl.
 merge_dir="$TEST_DIR/merge-nodes-isolation"
@@ -353,7 +521,23 @@ echo "merge-nodes-path-isolation PASSED"
 )
 echo "nodes_conf_is_sectioned-detection PASSED"
 
-# run_proxyctl_merge refuses to shell-render a sectioned nodes.conf.
+# empty center skips merge; enabled nodes (legacy & sectioned) trigger merge.
+(
+  export PROXYCTL_BIN="$TEST_DIR/unused-proxyctl-2"
+  export PROXYCTL_VERSION="v0.9.0"
+  export PROXYCTL_VALIDATED_BIN=""
+  empty_dir="$TEST_DIR/empty-center"
+  mkdir -p "$empty_dir"
+  printf '%s\n' '# schema-version: 2' '' > "$empty_dir/nodes.conf"
+  # shellcheck disable=SC1090
+  source "$HARNESS"
+  ! nodes_conf_has_enabled_nodes "$empty_dir/nodes.conf" || { echo "empty center should not have enabled nodes" >&2; exit 1; }
+  nodes_conf_has_enabled_nodes "$NODES_CONF" || { echo "legacy nodes.conf should have enabled nodes" >&2; exit 1; }
+  nodes_conf_has_enabled_nodes "$SECTIONED_NODES_CONF" || { echo "sectioned nodes.conf should have enabled nodes" >&2; exit 1; }
+)
+echo "empty-center-and-enabled-nodes PASSED"
+
+# run_proxyctl_merge refuses to run without a validated proxyctl for both legacy and sectioned nodes.conf.
 (
   export PROXYCTL_BIN="$TEST_DIR/unused-proxyctl-2"
   export PROXYCTL_VERSION="v0.9.0"
@@ -366,14 +550,16 @@ echo "nodes_conf_is_sectioned-detection PASSED"
     'SNI=example.com' > "$reject_dir/nodes.conf"
   # shellcheck disable=SC1090
   source "$HARNESS"
-  set +e
-  reject_output="$(run_proxyctl_merge "$reject_dir/nodes.conf" "$reject_dir/out" 2>&1)"
-  reject_status=$?
-  set -e
-  [[ "$reject_status" -ne 0 ]] || { echo "expected run_proxyctl_merge to fail for a sectioned nodes.conf" >&2; exit 1; }
-  [[ ! -e "$reject_dir/out/clash.yaml" ]] || { echo "clash.yaml must not be written when rejecting" >&2; exit 1; }
-  grep -Fq 'shell fallback renderer only supports legacy' <<<"$reject_output" || { echo "unexpected rejection message: $reject_output" >&2; exit 1; }
+  for target_conf in "$NODES_CONF" "$reject_dir/nodes.conf"; do
+    set +e
+    reject_output="$(run_proxyctl_merge "$target_conf" "$reject_dir/out" 2>&1)"
+    reject_status=$?
+    set -e
+    [[ "$reject_status" -eq 1 ]] || { echo "expected run_proxyctl_merge to fail with exit 1 for $target_conf" >&2; exit 1; }
+    [[ ! -e "$reject_dir/out/clash.yaml" && ! -e "$reject_dir/out/sr.txt" ]] || { echo "subscription files must not be written when rejecting" >&2; exit 1; }
+    grep -Fq 'Validated proxyctl binary is unavailable' <<<"$reject_output" || { echo "unexpected rejection message: $reject_output" >&2; exit 1; }
+  done
 )
-echo "run_proxyctl_merge-sectioned-rejection PASSED"
+echo "run_proxyctl_merge-refuses-without-validated-bin PASSED"
 
-echo "All 12 proxyctl scenarios passed"
+echo "All proxyctl scenarios passed"
