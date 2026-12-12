@@ -355,8 +355,6 @@ func mpFor(roots *openRoots, rootKey, relPath string) transaction.ManagedPath {
 	return transaction.ManagedPath{Root: roots.byKey(rootKey), RootKey: rootKey, Comps: append([]string(nil), comps...), Keys: keys, Leaf: leaf}
 }
 
-func targetKey(rootKey, relPath string) string { return rootKey + "/" + relPath }
-
 // probeIdentity is the one-time, pre-transaction bootstrap read that seeds
 // Journal.DirIDs for an ancestor directory that may already exist (spec
 // §7.1: "事务开始时...为每个受管路径的每一级祖先目录登记当前身份；当时不
@@ -633,7 +631,7 @@ const unitName = "proxyctl-reality.service"
 
 // unitStateTargetKey is the Target key systemd_* steps use — deliberately
 // a different key namespace ("systemd_state/...") from the unit *file's*
-// own write_file/remove_file target (targetKey(rootKeySystemd, ...)):
+// own write_file/remove_file target (e.g. rootKeySystemd + "/..."):
 // journal.Validate's per-target chain check (validatePathChains) groups
 // every step sharing one Target string, regardless of Kind, and requires
 // strict Post==Pre equality along that chain — a systemd_enable/disable
@@ -939,8 +937,6 @@ func (l instanceLayout) allManagedPaths(roots *openRoots) []transaction.ManagedP
 		mpFor(roots, rootKeyUsrLib, l.binaryRel),
 	}
 }
-
-func (l instanceLayout) txnAreaVarLibPath() string { return filepath.Dir(l.roots.StateDir) }
 
 // dlDirPath/clientDirPath are the transaction area's internal dl/ and
 // client/ subdirectories' real filesystem paths, needed only to hand an

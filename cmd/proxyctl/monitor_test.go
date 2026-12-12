@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/hlpclg/singbox-sub-manager/internal/filelock"
 	"github.com/hlpclg/singbox-sub-manager/internal/health"
+	"github.com/hlpclg/singbox-sub-manager/internal/hy2node"
 	"github.com/hlpclg/singbox-sub-manager/internal/monitor"
 	"github.com/hlpclg/singbox-sub-manager/internal/realitynode"
 	"github.com/hlpclg/singbox-sub-manager/internal/role"
@@ -672,5 +674,115 @@ func TestMonitor_Hy2PortOwnershipAndL4Lock(t *testing.T) {
 			t.Fatalf("L4 real flock was not released after timeout: %v", err)
 		}
 		_ = probe.Unlock()
+	})
+}
+
+func TestMonitorCLI_ComponentConfigPaths(t *testing.T) {
+	oldRepo := monitorGetRepo
+	oldL2 := monitorTryLockL2
+	oldDetect := monitorDetectComponents
+	oldReadR := monitorReadRealityInfo
+	oldReadH := monitorReadHy2Info
+	oldResolveSB := monitorResolveSingbox
+	oldResolveCfg := healthResolveConfig
+	oldAllChecks := healthAllChecks
+	oldMonitorNodes := monitorNodesPath
+	oldHealthNodes := healthDefaultNodesPath
+	defer func() {
+		monitorGetRepo = oldRepo
+		monitorTryLockL2 = oldL2
+		monitorDetectComponents = oldDetect
+		monitorReadRealityInfo = oldReadR
+		monitorReadHy2Info = oldReadH
+		monitorResolveSingbox = oldResolveSB
+		healthResolveConfig = oldResolveCfg
+		healthAllChecks = oldAllChecks
+		monitorNodesPath = oldMonitorNodes
+		healthDefaultNodesPath = oldHealthNodes
+	}()
+
+	t.Run("uninitialized center uses monitorNodesPath rather than healthDefaultNodesPath", func(t *testing.T) {
+		dir := t.TempDir()
+		nodesFile := filepath.Join(dir, "monitor-nodes.conf")
+		if err := os.WriteFile(nodesFile, []byte("# schema-version: 2\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		monitorNodesPath = nodesFile
+		healthDefaultNodesPath = filepath.Join(dir, "nonexistent-health-nodes.conf")
+		healthAllChecks = nil
+
+		repo := monitor.NewStateRepo(filepath.Join(dir, "state.json"), filepath.Join(dir, "paused"))
+		monitorGetRepo = func() monitor.StateRepo { return repo }
+		monitorTryLockL2 = func() (func(), error) { return func() {}, nil }
+		monitorDetectComponents = func() role.HostComponents {
+			return role.HostComponents{
+				Center:  role.Result{Status: role.StatusYes},
+				Reality: realitynode.DetectResult{Status: realitynode.StatusNotInstalled},
+				Hy2:     hy2node.DetectResult{Status: hy2node.StatusNotInstalled},
+			}
+		}
+		monitorResolveSingbox = func() (string, error) { return "", role.ErrSingboxRuntimeNotFound }
+		healthResolveConfig = func(domain string, _ func(string) ([]byte, error)) health.Config {
+			return health.Config{
+				Domain:           "sub.example.test",
+				SubscriptionRoot: dir,
+				Token:            "abcdef0123456789abcdef0123456789",
+				Timeouts:         health.DefaultTimeouts(),
+				Runner:           fakeHealthRunner{},
+				DiskFree:         func(string) (uint64, error) { return 10 << 30, nil },
+			}
+		}
+
+		var stdout, stderr bytes.Buffer
+		_ = cmdMonitor(nil, &stdout, &stderr)
+		var rep monitor.Report
+		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+			t.Fatalf("unmarshal report: %v\nraw: %s", err, stdout.String())
+		}
+		byID := make(map[string]health.Result, len(rep.Checks))
+		for _, c := range rep.Checks {
+			byID[c.ID] = c
+		}
+		for _, id := range []string{"subscription.clash", "subscription.sr"} {
+			if byID[id].Status != health.StatusWarn || byID[id].Code != health.CodeUninitializedSubscription {
+				t.Errorf("%s = %+v, want WARN + %q", id, byID[id], health.CodeUninitializedSubscription)
+			}
+		}
+	})
+
+	t.Run("non-center host checks root filesystem", func(t *testing.T) {
+		dir := t.TempDir()
+		var statPath string
+		healthAllChecks = nil
+		repo := monitor.NewStateRepo(filepath.Join(dir, "state.json"), filepath.Join(dir, "paused"))
+		monitorGetRepo = func() monitor.StateRepo { return repo }
+		monitorTryLockL2 = func() (func(), error) { return func() {}, nil }
+		monitorDetectComponents = func() role.HostComponents {
+			return role.HostComponents{
+				Center:  role.Result{Status: role.StatusNo},
+				Reality: realitynode.DetectResult{Status: realitynode.StatusNotInstalled},
+				Hy2:     hy2node.DetectResult{Status: hy2node.StatusNotInstalled},
+			}
+		}
+		healthResolveConfig = func(domain string, _ func(string) ([]byte, error)) health.Config {
+			return health.Config{
+				SubscriptionRoot: "/nonexistent/var/www/proxy-sub",
+				Timeouts:         health.DefaultTimeouts(),
+				Runner:           fakeHealthRunner{},
+				DiskFree: func(p string) (uint64, error) {
+					statPath = p
+					return 10 << 30, nil
+				},
+			}
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := cmdMonitor(nil, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit = %d, want 0; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+		}
+		if statPath != "/" {
+			t.Errorf("disk.space checked %q on non-center host, want \"/\"", statPath)
+		}
 	})
 }

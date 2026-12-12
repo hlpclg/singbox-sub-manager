@@ -311,29 +311,7 @@ func runMonitorOrchestrator(stdout, stderr io.Writer) int {
 	repo := monitorGetRepo()
 	cfg := healthResolveConfig("", nil)
 	components := monitorDetectComponents()
-	if components.CenterEnabled() && healthAllChecks == nil {
-		cfg.UninitializedSubscription, cfg.SubscriptionStateError = health.EvaluateSubscriptionState(
-			components.Center.Status == role.StatusYes,
-			monitorNodesPath,
-		)
-	} else if !components.CenterEnabled() && healthAllChecks == nil {
-		// Pure node or empty host has no /var/www/proxy-sub; check root filesystem.
-		cfg.SubscriptionRoot = "/"
-	}
-	if components.Reality.Status == realitynode.StatusInstalled {
-		if info, ok := monitorReadRealityInfo(); ok {
-			cfg.RealityPort = info.ListenPort
-			cfg.RealityConfig = info.ConfigPath
-			cfg.RealitySingboxBin = info.SingboxBin
-		}
-	}
-	if components.Hy2.Status == hy2node.StatusInstalled {
-		if info, ok := monitorReadHy2Info(); ok {
-			cfg.Hy2Port = info.ListenPort
-			cfg.Hy2Config = info.ConfigPath
-			cfg.Hy2SingboxBin = info.SingboxBin
-		}
-	}
+	populateComponentHealthConfig(&cfg, components, monitorNodesPath, monitorReadRealityInfo, monitorReadHy2Info)
 
 	runner := cfg.Runner
 	if runner == nil {
