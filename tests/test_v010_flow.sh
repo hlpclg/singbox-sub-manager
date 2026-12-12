@@ -35,8 +35,9 @@
 #                 printed, executed verbatim (--publish) -> idempotent re-paste ->
 #                 the printed disable command -> the printed enable command, with
 #                 the served subscription files checked over HTTPS against a
-#                 throw-away TLS server on 127.0.0.1:443; role refusals of
-#                 `node service install` and bootstrap-node.sh on the center.
+#                 throw-away TLS server on 127.0.0.1:443; co-host Reality port
+#                 80/443 refusals, co-host 9443 install/show/purge, and
+#                 bootstrap-node.sh refusal on the center.
 #
 # NOT covered here (kept honest in docs/reality-node-validation.md):
 #   real systemd (unit sandboxing, Restart=, journald), the private/loopback
@@ -449,7 +450,7 @@ publish_clean() {
 }
 
 test_center_side() {
-  local clash_after_add sr_after_add nodes_after_add bak_digest uuid
+  local clash_after_add sr_after_add nodes_after_add bak_digest uuid reserved_port cohost_add_cmd
 
   setup_center
   CAND_ENV=("FLOW=1" "PATH=$FAKEBIN:$PATH" "FLOW_SYSD_STATE=$SYSD_STATE" "SSL_CERT_FILE=$TEST_DIR/tls.pem")
@@ -467,13 +468,40 @@ test_center_side() {
   run_c node migrate
   expect_rc "migrate again: 0 (nothing to do)" 0
 
-  # --- role refusals on the center ---
+  # --- co-host port refusals (80/443), co-host 9443 lifecycle, and bootstrap refusal on the center ---
   mkdir -p "$SYSTEMD_RUN_DIR"
-  run_c node service install --name x --server 203.0.113.50 --port 9443
-  expect_rc "center: node service install -> 1 (role is not 'no')" 1
-  expect "center: node service install wrote no node assets" node_assets_absent
+  for reserved_port in 80 443; do
+    run_c node service install --name x --server 203.0.113.50 --port "$reserved_port"
+    expect_rc "center: node service install --port $reserved_port -> 1 (reserved port)" 1
+    expect "center: install --port $reserved_port explains reserved TCP 80/443" \
+      err_has "port $reserved_port is reserved by the local subscription center (TCP 80/443)"
+    expect "center: install --port $reserved_port wrote no node assets" node_assets_absent
+    run_c node service show
+    expect_rc "center: node service show after --port $reserved_port refusal -> 1" 1
+  done
+
+  run_c node service install --name cohost-n1 --server 203.0.113.50 --port 9443
+  expect_rc "center: cohost node service install --port 9443 -> 0" 0
+  expect "center: cohost install reports role yes and local hint" \
+    bash -c 'grep -Fq "subscription center role: yes" "$1" && grep -Fq "this host is a subscription center" "$1"' _ "$TEST_DIR/err"
+  expect "center: cohost install outputs one executable add command" cmd_count_is 1
+  cohost_add_cmd="$(one_cmd)"
+  expect "center: cohost install add command carries port 9443 and name cohost-n1" \
+    bash -c '[[ "$1" == *"--port '\''9443'\''"* && "$1" == *"--name '\''cohost-n1'\''" ]]' _ "$cohost_add_cmd"
+  expect "center: cohost install has no private key in output" no_secret_in_streams
+  expect "center: cohost service is active" fake_active
+  expect "center: cohost node listens on 9443" wait_port 9443
   run_c node service show
-  expect_rc "center: node service show -> 1" 1
+  expect_rc "center: cohost node service show -> 0" 0
+  expect "center: cohost show matches install add command" test "$(one_cmd)" = "$cohost_add_cmd"
+  run_c node service uninstall --purge
+  expect_rc "center: cohost uninstall --purge -> 0" 0
+  expect "center: cohost purge stops service and closes port 9443" \
+    bash -c '! ( [[ -s "$1/pid" ]] && kill -0 "$(cat "$1/pid")" 2>/dev/null ) && ! (exec 3<>/dev/tcp/127.0.0.1/9443) 2>/dev/null' _ "$SYSD_STATE"
+  expect "center: cohost purge removes all node assets" node_assets_absent
+  run_c node service show
+  expect_rc "center: node service show after cohost purge -> 1" 1
+
   set +e
   env "${CAND_ENV[@]}" LOCK_FILE=/run/lock/singbox-sub-manager.lock bash "$REPO_ROOT/bootstrap-node.sh" >"$TEST_DIR/out" 2>"$TEST_DIR/err" </dev/null
   RC=$?
@@ -564,7 +592,7 @@ test_real_flow() {
   if compgen -G '/var/lib/.proxyctl-reality-txn.tomb-*' >/dev/null; then
     bad "real flow: refusing to run, a transaction tombstone already exists"; return 0
   fi
-  if port_open 443 || port_open "$NODE_PORT"; then bad "real flow: 127.0.0.1:443 or :$NODE_PORT is already in use"; return 0; fi
+  if port_open 443 || port_open "$NODE_PORT" || port_open 9443; then bad "real flow: 127.0.0.1:443, :$NODE_PORT or :9443 is already in use"; return 0; fi
   for p in "${LOCK_PATHS[@]}"; do
     if [[ -e "$p" ]]; then LOCKS_PREEXISTING+=("$p"); fi
   done
