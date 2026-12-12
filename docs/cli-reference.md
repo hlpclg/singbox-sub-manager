@@ -1,6 +1,6 @@
 # CLI 参数参考
 
-本页收录 `proxyctl` 严格模式命令的参数全集（规格 §4.5）。当前包含 `node service install|reinstall|show`（Task 7）、`uninstall`、`recover`（Task 8），以及 `node publish` 和带 `--publish` 的 `node add/edit/enable/disable/remove`（Task 9）。`bootstrap-node.sh` 首次安装模式的参数见文末（Task 11）；升级模式（`--upgrade`）见文末（Task 12）。
+本页收录 `proxyctl` 严格模式命令的参数全集（规格 §4.5），包含 `node service install|reinstall|show|uninstall|recover`，以及 `node publish` 和带 `--publish` 的 `node add/edit/enable/disable/remove`。`bootstrap-node.sh` 首次安装与升级模式（`--upgrade`）的参数见下文。
 
 旧的 `node list/add/edit/remove/enable/disable/migrate`（不带 `--publish`）解析、输出和 `--nodes PATH` 语义不变，不在本页范围内；用法见本页末尾“旧版兼容：节点管理与订阅合并”。
 
@@ -32,9 +32,9 @@ proxyctl node service install [--type vless-reality|hysteria2] --name NAME --ser
 | `--name` | 字符串 | 是 | — | 节点名，规则同 `nodes.Validate`；不能以 `-` 开头 |
 | `--server` | 字符串 | 是 | — | IPv4 字面量或主机名（≤253 字符，每段 1–63 个 `[A-Za-z0-9-]`，不以 `-` 开头/结尾，至少一个 `.`）；不接受 IPv6 字面量 |
 | `--port` | 整数 | 否 | `443` | 1–65535（VLESS Reality 为 TCP；Hysteria2 为 UDP，与订阅中心 TCP 80/443 不冲突） |
-| `--sni` | 字符串 | 否 | `www.microsoft.com` | 规则同 `--server` 的主机名规则，但不能是 IP 字面量 |
+| `--sni` | 字符串 | 否 | `www.microsoft.com`（`vless-reality`）/ `www.bing.com`（`hysteria2`） | 规则同 `--server` 的主机名规则，但不能是 IP 字面量 |
 
-无位置参数。执行顺序：解析并校验取值 → root → 角色 → 快速预检（Reality 含 dest 探测，Hysteria2 含 UDP 端口检查）→ 取 `L1, L3`（Reality）或 `L1, L4`（Hysteria2）→ 角色与状态复查 → 事务。退出码见下表。
+无位置参数。执行顺序：解析并校验取值 → root → 角色 → 快速预检（Reality 含 dest 探测，Hysteria2 含 UDP 端口检查且遇到残留 `/etc/sing-box/config.json` 或 `sing-box.service` 会拒绝安装并返回 1）→ 取 `L1, L3`（Reality）或 `L1, L4`（Hysteria2）→ 角色与状态复查 → 事务。退出码见下表。
 
 ### `reinstall`
 
@@ -178,7 +178,7 @@ proxyctl node enable|disable|remove --publish [--min-version vX.Y.Z] NAME
 
 - 流程是“收集全部输入 → 打印等价命令（flag 在节点名之前，参数值单引号，空值 `''`）→ 询问确认 → 调用命令”。**确认之前不取锁、不写入**；所有确认默认“否”（`[y/N]`），只有只读的“显示”（`node service show`）默认“是”（`[Y/n]`），直接回车即执行。回答 `n`（或任何不是 `y`/`yes` 的内容）、在默认“否”的确认处直接回车、输入结束（EOF），或在选择类提示处输入 `0`/`q`，都在没有任何副作用的情况下取消，返回 0。确认之后的取消（锁等待、事务中收到 SIGINT/SIGTERM）完全由被调用的命令按 §13.3 处理，菜单没有自己的信号处理。
 - 菜单返回被调用命令的退出码（0/1/2/4/5 的含义见各命令）；报错原样输出，菜单不改写。菜单自己发现的输入问题在确认之前报告：install 的参数不合法、端口不是整数、节点名以 `-` 开头返回 2；添加/编辑的节点字段语义不合法返回 1（与 `--publish` 命令自己的预检一致）。
-- 不可用项和原因按规格 §4.2、§4.3：安装/重装要求订阅中心为“否”，添加/管理/发布要求订阅中心为“是”；角色“不确定”时这些项都不可用并列出原因；存在未完成的发布事务时添加/管理/发布不可用。
+- 不可用项和原因：添加/管理/发布要求订阅中心为“是”；安装/重装在独立节点机（“否”）和订阅中心（“是”）上均可用（订阅中心上 Reality 菜单默认 `8443` 且禁止 80/443 安装及历史 80/443 实例重装，独立 Hysteria2 与订阅中心 TCP 80/443 无冲突）；角色“不确定”时这些项均不可用并列出原因；存在未完成的发布事务时添加/管理/发布不可用。
 - 添加/管理/发布前，如果默认 `nodes.conf` 仍是旧格式：显示备份位置 `nodes.conf.bak`，请求确认后执行 `proxyctl node migrate`（沿用迁移的备份语义和默认 `nodes.conf` 的锁）。拒绝、EOF 或迁移失败：原文件保持不变，不继续注册或发布，返回 1（迁移失败时返回迁移命令自己的退出码）。非交互命令（`node publish`、`--publish` 的 CRUD）遇到旧格式仍然只拒绝（返回 1），不会自动迁移。
 
 详细的命令行为、粘贴输出格式和已知限制见 [docs/reality-node.md](reality-node.md)。
@@ -187,7 +187,7 @@ proxyctl node enable|disable|remove --publish [--min-version vX.Y.Z] NAME
 
 ```text
 sudo bash bootstrap-node.sh
-sudo bash bootstrap-node.sh [--replace-proxyctl] --name NAME --server ADDR [--port PORT] [--sni SNI]
+sudo bash bootstrap-node.sh [--replace-proxyctl] [--type vless-reality|hysteria2] --name NAME --server ADDR [--port PORT] [--sni SNI]
 ```
 
 脚本自己只认识 `--replace-proxyctl`；其余参数不解释，原样传给 `proxyctl node service install`（解析、取值校验和退出码以该命令为准，见上文 `install`）。
@@ -199,7 +199,8 @@ sudo bash bootstrap-node.sh [--replace-proxyctl] --name NAME --server ADDR [--po
 | 带参数 | 去掉 `--replace-proxyctl`，其余参数逐字节不变地 `exec proxyctl node service install ...` |
 
 - `--replace-proxyctl`：本机 `/usr/local/bin/proxyctl` 的 `.sha256` 缺失或与二进制不符时，授权重新安装固定版本的 `proxyctl`。它不会替换或降级校验通过的 `proxyctl`，也不会传给 `proxyctl`。可以和其他参数同时出现，位置不限。
-- 固定版本（`v0.10.2`）是脚本内置的，不接受环境变量或参数覆盖。下载每个文件限时 120 秒，锁等待最长 30 秒。
+- 已安装同一协议后不能重复执行 `install`（返回 1，更新请用 `reinstall` 或先 `uninstall --purge`）；若通过无参菜单已完成某协议安装，无需再对同一协议执行 `install`（同机可继续安装另一协议）。
+- 固定版本（`v0.11.0`）是脚本内置的，不接受环境变量或参数覆盖。下载每个文件限时 120 秒，锁等待最长 30 秒。
 - 退出码：`1` 修改之前失败（非 root、OS 或架构不支持、订阅中心角色不是“否”、取锁超时、下载或校验失败、本机 `proxyctl` 决策表要求停止）；`2` 用法错误；带参数或进入菜单时，其余退出码就是被 exec 的 `proxyctl` 命令的退出码。
 - 决策表、角色预检和锁顺序见 [reality-node.md](reality-node.md) 的“首次安装”一节。
 
@@ -222,7 +223,7 @@ sudo bash bootstrap-node.sh --upgrade
 
 - 退出码：`0` 成功或已是该版本；`1` 替换之前失败（已安装文件不变）；`2` 用法错误；`4` 替换或验证失败、已从旧副本恢复；`5` 恢复也失败，需人工介入（输出旧副本路径 `/var/lib/proxyctl-bootstrap/previous/`）。
 - 取消：替换开始之前收到 SIGINT/SIGTERM 返回 1；替换开始之后、验证完成之前收到按失败处理（4 或 5）；验证完成之后收到仍返回 0。
-- 锁：L1（30 秒）后 L3（10 秒）；兼容检查期间父进程只保留 L1。
+- 锁：L1（30 秒）后 L3（10 秒）、L4（10 秒）；兼容检查期间父进程只保留 L1。
 - 完整流程、旧副本、人工回滚步骤和 SIGKILL 后的修复见 [reality-node.md](reality-node.md) 的“升级”一节。
 
 ## 旧版兼容：节点管理与订阅合并
@@ -261,13 +262,13 @@ sudo bash bootstrap-node.sh --upgrade
 4. 更新订阅
 5. 选择节点并连接
 
-`sr.txt` 每行包含一个 Hysteria2 节点 URI。
+`sr.txt` 每行包含一个已启用节点的订阅 URI（同时支持 `vless://` 与 `hysteria2://`）。
 
 ### 合并多个节点
 
 订阅中心的节点列表保存在：
 
-```bash
+```text
 /etc/singbox-sub-manager/nodes.conf
 ```
 
@@ -300,22 +301,24 @@ US-HY2|3.3.3.3|443|PASSWORD|OBFS_PASSWORD|www.bing.com
 sudo ./install-proxy.sh sub.example.com admin@example.com
 ```
 
-也可以单独运行 `merge-nodes.sh`，避免重装服务：
+也可以单独运行 `merge-nodes.sh`（先下载并校验指定脚本，失败停止），避免重装服务：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/hlpclg/singbox-sub-manager/main/merge-nodes.sh \
-  -o merge-nodes.sh
-chmod +x merge-nodes.sh
-sudo ./merge-nodes.sh
+BASE="https://github.com/hlpclg/singbox-sub-manager/releases/download/v0.11.0"
+curl -fsSLO "${BASE}/merge-nodes.sh" \
+  && curl -fsSLO "${BASE}/checksums.txt" \
+  && grep -E '^[0-9a-fA-F]{64} [ *]merge-nodes\.sh$' checksums.txt | sha256sum -c - \
+  && chmod +x merge-nodes.sh \
+  && sudo ./merge-nodes.sh
 ```
 
-`merge-nodes.sh` 会下载并校验 GitHub Release 中的 `proxyctl`。这要求项目已发布对应的 `v0.10.2`（或由 `PROXYCTL_VERSION` 指定的）Release。
+`merge-nodes.sh` 会下载并校验 GitHub Release 中的 `proxyctl`。这要求项目已发布对应的 `v0.11.0`（或由 `PROXYCTL_VERSION` 指定的）Release。
 
 `proxyctl` 校验与执行逻辑：
 - 只复用固定路径 `/usr/local/bin/proxyctl`，且要求版本匹配、当前 SHA256 与同路径 `.sha256` 记录一致；
 - 固定路径文件缺失或任一校验不匹配时，从 GitHub Release 下载对应架构二进制并校验 SHA256 及 `version` 输出；
 - PATH 中其他同名 `proxyctl` 不会被复用或执行；
-- `install-proxy.sh` 若无法安装带 `monitor` 支持且通过校验的 `proxyctl` 会失败退出，不会启用监控 timer；
+- `install-proxy.sh` 若无法安装带 `monitor` 支持且通过校验的 `proxyctl` 会直接失败退出，不会启用监控 timer，也不会继续执行后续订阅渲染；
 - `merge-nodes.sh` 无内置渲染器回退，若无法获取校验通过的 `proxyctl` 会明确报错退出。
 
 自 v0.10.0 起，`merge-nodes.sh` 整个运行期间会依次获取安装锁和恢复锁（各最长等待 30 秒），从而与 `install-proxy.sh`、`backup`、`restore`、`monitor` 串行；取到两把锁后如果发现遗留的订阅发布事务，会拒绝执行并提示先运行 `proxyctl node publish --recover`。
@@ -343,7 +346,7 @@ proxyctl node add --name JP-HY2 --server 1.2.3.4 --port 443 \
 
 # 新增 VLESS Reality 节点
 proxyctl node add --name JP-Reality --type vless-reality --server 1.2.3.4 --port 443 \
-  --uuid <uuid> --public-key <reality-public-key> --short-id '' --sni www.microsoft.com
+  --uuid '<uuid>' --public-key '<reality-public-key>' --short-id '' --sni www.microsoft.com
 
 # 修改字段（只改传入项；--name 可改名）
 proxyctl node edit JP-HY2 --port 8443
@@ -361,7 +364,7 @@ proxyctl subscription build --nodes /etc/singbox-sub-manager/nodes.conf --output
 
 节点文件权限为 `0600`，每次修改前自动备份为 `nodes.conf.bak`。
 
-自 v0.10.0 起，写入**默认** `nodes.conf`（即不带 `--nodes` 或 `--nodes` 指向同一文件）的 `add/edit/enable/disable/remove/migrate` 会先获取一把主机级锁，避免与 `install-proxy.sh`、`bootstrap-node.sh --upgrade`、订阅发布等操作交叉写入；取锁后如果发现本机存在 Reality 节点实例的痕迹，或存在遗留的订阅发布事务，命令会拒绝执行并返回失败，不做任何修改（这类主机应改用 `proxyctl node service ...` 管理，而不是本节的订阅中心 CRUD）。用 `--nodes PATH` 指向其他文件的调用不受影响，行为与之前完全一致。
+自 v0.10.0 起，写入**默认** `nodes.conf`（即不带 `--nodes` 或 `--nodes` 指向同一文件）的 `add/edit/enable/disable/remove/migrate` 会先获取主机级锁 `L1`，避免与 `install-proxy.sh`、`bootstrap-node.sh --upgrade`、订阅发布等操作交叉写入；取锁后若存在遗留的订阅发布事务，或本机为纯节点机（订阅中心角色为“否”）且存在 Reality/Hysteria2 实例痕迹，命令会拒绝执行并返回失败，不做任何修改（订阅中心主机允许与合法的 Reality/Hysteria2 实例同机共存）。用 `--nodes PATH` 指向其他文件的调用不受影响，行为与之前完全一致。
 
 #### 从旧格式迁移
 
@@ -383,13 +386,13 @@ proxyctl node migrate
 
 再用 `proxyctl node add --type vless-reality ...` 添加节点。VLESS Reality 节点的 `flow`（`xtls-rprx-vision`）、`fingerprint`（`chrome`）和传输方式（裸 TCP）是固定值，不支持自定义。
 
-**版本兼容警告**：一旦 `nodes.conf` 写入 `TYPE=` 字段（执行过 `node migrate`、`node add` 或任何其他节点管理命令之后），就不能再被 更早版本 的 `proxyctl` 或 `merge-nodes.sh` 解析——它们会报 `unknown key "TYPE"` 并失败。升级到 v0.9.0 后，必须同时把 `install-proxy.sh`/`merge-nodes.sh` 换成 v0.9.0 tag 下的版本，不要混用旧脚本。
+**版本兼容警告**：一旦 `nodes.conf` 写入 `TYPE=` 字段（执行过 `node migrate`、`node add` 或任何其他节点管理命令之后），就不能再被更早版本的 `proxyctl` 或 `merge-nodes.sh` 解析——它们会报 `unknown key "TYPE"` 并失败。升级到 v0.9.0 及以上版本后，必须同时使用与 `proxyctl` 同一 Release tag 下的 `install-proxy.sh`/`merge-nodes.sh`，不要混用旧脚本。
 
 ---
 
 ## 健康检查（`proxyctl health`）
 
-`proxyctl health [--json] [--verbose] [--domain DOMAIN] [--remote --nodes PATH]` 按本机已检测到的主机组件（订阅中心角色与独立 Reality 实例状态）动态编排检查项：
+`proxyctl health [--json] [--verbose] [--domain DOMAIN] [--remote [--nodes PATH]]` 按本机已检测到的主机组件（订阅中心角色、独立 Reality 实例与独立 Hysteria2 实例状态）动态编排检查项：
 
 - **订阅中心组件（`role != StatusNo`）**：
   - 保留既有检查项 ID：`service.caddy`、`port.tcp443`、`port.tcp80`、`config.caddy`、`subscription.token`、`subscription.clash`、`subscription.sr`、`http.subscription`、`tls.certificate`、`tls.expiry`、`dns.resolve`、`disk.space`；
@@ -398,18 +401,47 @@ proxyctl node migrate
   - **空中心首发前 `WARN`**：仅当角色为 `StatusYes` 且默认 `nodes.conf` 成功解析且启用节点数为 `0` 时，缺失的 `subscription.clash`、`subscription.sr` 和 404 的 `http.subscription` 返回 `warn` 并携带 JSON 字段 `"code": "uninitialized_subscription"`；若 `nodes.conf` 缺失、损坏或角色为 `StatusUncertain`，一律报 `fail`。
 - **独立 Reality 实例（`status != NotInstalled`）**：
   - `Installed`：追加 `service.reality`、`port.reality`、`config.reality`；
-  - `Inconsistent` / `UnfinishedTxn`：追加 `instance.reality`（`fail`）；
-  - 纯节点机（`role == StatusNo`）跳过订阅中心检查并保留 `disk.space`。
+  - `Inconsistent` / `UnfinishedTxn`：追加 `instance.reality`（`fail`）。
+- **独立 Hysteria2 实例（`status != NotInstalled`）**：
+  - `Installed`：追加 `service.hy2`、`port.hy2`、`config.hy2`；
+  - `Inconsistent` / `UnfinishedTxn`：追加 `instance.hy2`（`fail`）。
+- **纯节点机（`role == StatusNo`）**：跳过订阅中心检查并保留 `disk.space`。
 - **远程节点探测（`--remote`）**：
-  - 优先使用本机有效 `proxyctl-reality` manifest 登记的私有 `sing-box`，其次使用 `PATH` 中的 `sing-box`；
+  - 优先使用本机有效 `proxyctl-reality` manifest 登记的私有 `sing-box`，其次使用有效 `proxyctl-hy2` manifest 登记的私有 `sing-box`，最后使用 `PATH` 中的 `sing-box`；
   - 若均不存在，输出 `remote.runtime` 为 `warn` 并携带 `"code": "remote_probe_runtime_missing"`（退出码 `2`），不触发 crash 或 `fail`。
+- **只读声明与配置推断**：默认本地检查仅读取系统状态并发起本机连接，绝不修改系统状态或写盘（启用 `--remote` 时会写入临时 `/tmp/singbox-*.json` 配置、启动 `sing-box` 并经远端节点发起探测）。域名/路径推断优先级：`--domain` > `/etc/singbox-sub-manager/install.json` > `/etc/caddy/Caddyfile`。
+- **退出码**：`0` HEALTHY（全部 PASS）、`1` UNHEALTHY（至少一个 FAIL）、`2` DEGRADED（至少一个 WARN，无 FAIL）、`3` 参数错误或内部运行异常。
 
 ---
 
 ## 监控与自动恢复（`proxyctl monitor`）
 
-`proxyctl monitor [pause|resume|status]` 按本机组件视图动态编排受管服务与必需检查项：
+`proxyctl monitor [pause|resume|status]` 按本机组件视图动态编排受管服务与必需检查项（订阅中心由 `install-proxy.sh` 安装 `proxyctl-monitor.timer` 每 5 分钟运行一次，独立节点机的 `bootstrap-node.sh` 不安装该 timer；触发项连续失败达到阈值才触发重启，每次自愈后进入 30 分钟冷却）：
 
 - **订阅中心（`role != StatusNo`）**：监控 `caddy`（触发项 `service.caddy`、`port.tcp443`、`port.tcp80`），持 `L2` 锁执行配置校验、端口归属检查与重启复检。
-- **独立 Reality 实例（`status == Installed`）**：监控 `proxyctl-reality`（触发项 `service.reality`、`port.reality`）。自愈时在持有 `L2` 的基础上非阻塞 `TryLock(L3)`，持锁后重检实例仍为 `Installed` 且无未完成事务，并重读 `instance.json.listen_port` 与 `manifest.json` 私有二进制路径；TCP 端口归属仅在服务停机且端口空闲、或服务活跃且该端口全部监听 socket 均归属其 `MainPID` 时放行。拿不到 `L3`、状态变更或端口归属预检失败时跳过本轮重启，不写 `recovery_in_progress` 或冷却。
-- **30 分钟远程探测降级**：与 `proxyctl health --remote` 复用同一 `sing-box` 运行时解析顺序；纯订阅中心无可用 `sing-box` 时跳过远程探测并在 JSON 报告中记录 `"remote_probe_skipped": "no_singbox_runtime"`，不影响本机服务监控与退出码。
+- **独立 Reality 实例（`status == Installed`）**：监控 `proxyctl-reality`（触发项 `service.reality`、`port.reality`）。自愈时在持有 `L2` 的基础上非阻塞 `TryLock(L3)`，持锁后重检实例仍为 `Installed` 且无未完成事务，并重读 `instance.json.listen_port` 与 `manifest.json` 私有二进制路径；TCP 端口归属仅在服务停机且端口空闲、或服务活跃且该端口全部监听 socket 均归属其 `MainPID` 时放行。拿不到 `L3`、状态变更或端口归属预检失败时跳过本轮重启，不写 `recovery_in_progress`、不进入冷却，也不递增 `FailureCount`。
+- **独立 Hysteria2 实例（`status == Installed`）**：监控 `proxyctl-hy2`（触发项 `service.hy2`、`port.hy2`）。自愈时在持有 `L2` 的基础上非阻塞 `TryLock(L4)`，持锁后重检实例仍为 `Installed` 且无未完成事务，并重读 `instance.json.listen_port` 与 `manifest.json` 私有二进制路径；UDP 端口归属仅在服务停机且端口空闲、或服务活跃且该端口全部监听 socket 均归属其 `MainPID` 时放行。拿不到 `L4`、状态变更或端口归属预检失败时跳过本轮重启，不写 `recovery_in_progress`、不进入冷却，也不递增 `FailureCount`。
+- **30 分钟远程探测降级**：`monitor` 不接受 `--remote` / `--nodes` 参数，自动按 30 分钟节流读取默认 `nodes.conf` 执行远程探测；与 `proxyctl health --remote` 复用同一 `sing-box` 运行时解析顺序（`proxyctl-reality` → `proxyctl-hy2` → `PATH`）；纯订阅中心无可用 `sing-box` 时跳过远程探测并在 JSON 报告中记录 `"remote_probe_skipped": "no_singbox_runtime"`，不影响本机服务监控与退出码。
+- **状态与锁**：状态文件 `/var/lib/singbox-sub-manager/monitor-state.json`，暂停标记 `/var/lib/singbox-sub-manager/monitor-paused`。退出码：`0` 最终健康、`1` 恢复失败、`2` 降级但未发生失败恢复、`3` 无法可靠决策（包括与 `backup`/`restore`/`publish` 冲突拿不到恢复锁时跳过本轮，下一周期自动恢复）。
+
+---
+
+## 备份与恢复（`proxyctl backup` / `proxyctl restore`）
+
+`proxyctl backup` 持 `L2` 锁（最长等待 30 秒），将纯订阅中心持久化状态打包为可校验的 `.tar.gz` 归档（`/etc/singbox-sub-manager/`、`/etc/caddy/Caddyfile`、订阅 token、monitor 状态与暂停标记；不包含 `clash.yaml`/`sr.txt` 渲染产物、独立 Reality/Hysteria2 实例私钥，也不归档旧版 `/etc/sing-box/config.json`）。归档权限 `0600`，目录权限 `0700`；归档包含订阅 token 与节点凭证，复制到外部存储时请按同等安全级别保管。
+
+```bash
+sudo proxyctl backup                             # 默认写入 /var/lib/singbox-sub-manager/backups/，保留最近 10 份
+sudo proxyctl backup --keep 3                    # 保留 3 份（--keep 0 不清理）
+sudo proxyctl backup --out /root/before.tar.gz   # 输出到指定路径
+sudo proxyctl backup list                        # 列出可用归档
+
+ARCHIVE="/var/lib/singbox-sub-manager/backups/backup-YYYYMMDDTHHMMSSZ.tar.gz"
+sudo proxyctl restore "$ARCHIVE" --dry-run        # 只读预览，不加锁、不写盘、不重启
+sudo proxyctl restore "$ARCHIVE"                  # 事务恢复 → 重启受影响服务 → 健康复检
+sudo proxyctl restore "$ARCHIVE" --no-restart     # 仅恢复文件，不重启服务
+```
+
+- **事务与回滚**：`restore` 按 `L1 -> L2 -> L3 -> L4` 顺序持锁，校验归档（校验和、路径安全及纯订阅中心规则：不得含 `etc/sing-box/config.json`、须含 `"mode": "center"` 的 `install.json` 和 `/.well-known/proxyctl-health` 的 `Caddyfile`），落盘前在 `/var/lib/singbox-sub-manager/restore-snapshots/` 保存逐字节恢复前映像。若重启后复检失败则自动回滚；回滚成功返回 `4`，回滚失败返回 `5` 并保留该映像目录供人工恢复。`restore` 不会重新渲染 `clash.yaml`/`sr.txt`，在已部署订阅中心恢复 `nodes.conf` 后请执行 `sudo proxyctl node publish` 重新发布订阅。
+- **对 monitor 的影响**：归档中存在的 `monitor-state.json` 与 `monitor-paused` 会按归档内容还原（备份时处于暂停，恢复后仍为暂停，需手动 `proxyctl monitor resume`）；若归档不含 `monitor-paused`，恢复时会删除本机既有暂停标记；若归档不含 `monitor-state.json`，则保留磁盘上现有的状态文件不变。
+- **退出码（仅适用于 `backup` / `restore`）**：`0` 成功、`1` I/O 或服务失败、`2` 参数错误、`3` 归档校验或安全预检失败（零写入）、`4` 复检失败且已自动回滚、`5` 回滚失败需人工介入。

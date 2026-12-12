@@ -75,7 +75,7 @@
 
 ### 粘贴输出格式（规格 §10.1）
 
-每个输出块恰好一行不以 `#` 开头的可执行命令；有备选命令时，备选命令连同说明整行以 `#` 开头。所有命令都带 `--publish --min-version v0.10.0`，flag 在节点名之前，参数值用单引号引用（空值 `''`）。四个模板：
+每个输出块恰好一行不以 `#` 开头的可执行命令；有备选命令时，备选命令连同说明整行以 `#` 开头。Reality 节点命令均固定带 `--publish --min-version v0.10.0`（独立 Hysteria2 节点固定带 `--publish --min-version v0.11.0`），flag 在节点名之前，参数值用单引号引用（空值 `''`）。Reality 四个模板：
 
 ```bash
 sudo proxyctl node add --publish --min-version v0.10.0 --type vless-reality --server '<server>' --port '<listen_port>' --uuid '<uuid>' --public-key '<pubkey>' --short-id '<short_id>' --sni '<sni>' --name '<name>'
@@ -106,21 +106,19 @@ sudo proxyctl node remove --publish --min-version v0.10.0 '<name>'
 - `reinstall` 不接受修改 `name`/`server`/`port`/`sni`；需要这些变化时先 `uninstall --purge` 再重新 `install`（公钥、UUID、short_id 会重新生成，订阅中心需要先 `remove` 旧节点再 `add`）。
 - `--export-backup` 归档没有受支持的导入或解压恢复方式，见上文。
 - 内存：下载 sing-box 时，`extractMember`（`internal/realitynode/download.go`）会把解包出来的整个 `sing-box` 成员（约 76–81 MB）先读入内存缓冲区再写盘，缓冲区扩容过程中旧缓冲区在被回收前仍占用内存，所以瞬时占用数倍于二进制本身（这是读代码得出的原因，未用内存分析工具实测）。真机上，总内存 412 MB、无 swap 的实例执行 `install` 时 `proxyctl` 内存涨到约 197 MB 被 OOM killer 杀掉（`Killed`，退出码 137）；总内存约 1.8 GB 的 arm64 实例上安装成功。**节点机建议至少 1 GB 内存**，该下限尚未在 1 GB 实例上实测确认。内存不足被杀之后，见 [troubleshooting.md](troubleshooting.md) 的“安装被 OOM killer 杀掉”。
-- 真实 systemd 上 uninstall/purge 的一个恢复窗口尚未验证，待 Task 13 真机验收：unit 文件已删除之后、`daemon-reload` 完成之前发生崩溃，或 `daemon-reload` 调用本身失败时，回滚的降级步骤会对已不存在的 unit 文件执行 `systemctl disable`，真实 systemd 可能拒绝，结果是返回 5（而不是 4 或 0），事务区和现场原样保留；处理方式见 [troubleshooting.md](troubleshooting.md) 中关于退出码 5 的通用做法。
+- 真实 systemd 主机上 uninstall/purge 的一个恢复窗口尚未验证：unit 文件已删除之后、`daemon-reload` 完成之前发生崩溃，或 `daemon-reload` 调用本身失败时，回滚的降级步骤会对已不存在的 unit 文件执行 `systemctl disable`，真实 systemd 可能拒绝，结果是返回 5（而不是 4 或 0），事务区和现场原样保留；处理方式见 [troubleshooting.md](troubleshooting.md) 中关于退出码 5 的通用做法。
 
 ## 首次安装（`bootstrap-node.sh`，Task 11，规格 §12）
 
-**首次两步，之后只需记住 `sudo proxyctl node`**。脚本是 v0.10.2 Release 的 asset：
+**首次两步，之后只需记住 `sudo proxyctl node`**。脚本是 v0.11.0 Release 的 asset，先下载并校验指定文件通过后再执行（任一步或校验失败即停止）：
 
 ```bash
-curl -fsSLO https://github.com/hlpclg/singbox-sub-manager/releases/download/v0.10.2/bootstrap-node.sh
+BASE="https://github.com/hlpclg/singbox-sub-manager/releases/download/v0.11.0"
+curl -fsSLO "${BASE}/bootstrap-node.sh" \
+  && curl -fsSLO "${BASE}/checksums.txt" \
+  && grep -E '^[0-9a-fA-F]{64} [ *]bootstrap-node\.sh$' checksums.txt | sha256sum -c - \
+  && sudo bash bootstrap-node.sh
 ```
-
-```bash
-sudo bash bootstrap-node.sh
-```
-
-可选校验：另下载同一 Release 的 `checksums.txt`，执行 `sha256sum -c --ignore-missing checksums.txt`，看到 `bootstrap-node.sh: OK` 再运行脚本。
 
 执行顺序（先到先停，前面任何一步失败都不会进入下一步）：
 
@@ -132,7 +130,7 @@ sudo bash bootstrap-node.sh
 
 ### 本机已有 `proxyctl` 时的决策
 
-固定版本是脚本内置的 `v0.10.2`，不能由环境变量或参数改写。只有 `.sha256` 校验通过的二进制才会被执行（先比对哈希，再 `version`）。
+固定版本是脚本内置的 `v0.11.0`，不能由环境变量或参数改写。只有 `.sha256` 校验通过的二进制才会被执行（先比对哈希，再 `version`）。
 
 | 本机 proxyctl | 处理 |
 |---|---|
@@ -147,14 +145,14 @@ sudo bash bootstrap-node.sh
 
 ### 安装步骤（需要安装时）
 
-1. 在 `/usr/local/bin/` 里用 `mktemp` 创建临时文件，下载 `proxyctl-linux-<amd64|arm64>` 和 `checksums.txt`（来自 `https://github.com/hlpclg/singbox-sub-manager/releases/download/v0.10.2/`，每个文件限时 120 秒）。
-2. `checksums.txt` 中必须恰好有一行对应该资产，SHA256 必须匹配；下载得到的二进制 `version` 输出必须等于 `v0.10.2`，`node service --help` 退出码必须为 0。任何一项失败：删除全部临时文件，返回 1，已安装的文件保持原样。
+1. 在 `/usr/local/bin/` 里用 `mktemp` 创建临时文件，下载 `proxyctl-linux-<amd64|arm64>` 和 `checksums.txt`（来自 `https://github.com/hlpclg/singbox-sub-manager/releases/download/v0.11.0/`，每个文件限时 120 秒）。
+2. `checksums.txt` 中必须恰好有一行对应该资产，SHA256 必须匹配；下载得到的二进制 `version` 输出必须等于 `v0.11.0`，`node service --help` 退出码必须为 0。任何一项失败：删除全部临时文件，返回 1，已安装的文件保持原样。
 3. 先 rename 二进制（0755），再 rename `.sha256`（0644，内容为小写十六进制哈希加换行，与 `install-proxy.sh` 布局相同），都在同一目录内；最后复核已安装二进制的哈希等于 sidecar、`version` 等于固定版本。
 4. SIGINT/SIGTERM 在任何阶段都会终止进行中的下载、删除临时文件、释放锁，返回 1。
 
 ### 确认 `proxyctl` 之后
 
-- 无参数且 stdin、stdout 都是终端：`exec proxyctl node`（菜单）。
+- 无参数且 stdin、stdout 都是终端：`exec proxyctl node`（菜单）；在菜单内安装某协议后，该协议已处于“已安装”状态，不能重复执行 `install`（会返回 1，更新请用 `reinstall`；同机可继续安装另一协议）。
 - 带参数：去掉 `--replace-proxyctl` 后其余参数原样（逐字节）交给 `exec proxyctl node service install ...`；退出码就是该命令的退出码。
 - 无参数且不是终端：输出用法，返回 2（此时 `proxyctl` 已经装好或修复）。
 
@@ -164,21 +162,21 @@ sudo bash bootstrap-node.sh
 
 Ubuntu 26.04 上，节点升级的兼容检查使用 GNU `timeout` 结束超时的进程组。标准系统已提供 `gnutimeout`。精简镜像若缺少该命令且默认 `timeout` 为 uutils，请先安装 `gnu-coreutils`。
 
-节点机在套件更新规格交付之前的**唯一**升级入口（节点机不支持 `install-proxy.sh update`，订阅中心才用它）。从**目标版本的 Release** 下载该版本的 `bootstrap-node.sh`（目标版本就是脚本内置的 `v0.10.2`），再升级：
+节点机在套件更新规格交付之前的**唯一**升级入口（节点机不支持 `install-proxy.sh update`，订阅中心才用它）。从**目标版本的 Release** 下载该版本的 `bootstrap-node.sh` 与 `checksums.txt`（目标版本就是脚本内置的 `v0.11.0`），校验通过后再升级（任一步或校验失败即停止）：
 
 ```bash
-curl -fsSLO https://github.com/hlpclg/singbox-sub-manager/releases/download/v0.10.2/bootstrap-node.sh
-```
-
-```bash
-sudo bash bootstrap-node.sh --upgrade
+BASE="https://github.com/hlpclg/singbox-sub-manager/releases/download/v0.11.0"
+curl -fsSLO "${BASE}/bootstrap-node.sh" \
+  && curl -fsSLO "${BASE}/checksums.txt" \
+  && grep -E '^[0-9a-fA-F]{64} [ *]bootstrap-node\.sh$' checksums.txt | sha256sum -c - \
+  && sudo bash bootstrap-node.sh --upgrade
 ```
 
 `--upgrade` 必须是唯一参数；与任何其他参数（包括 `--replace-proxyctl`）同时出现返回 2，早于 root 检查、加锁和网络。升级模式不 exec `proxyctl`，做完就退出。
 
-顺序（先到先停）：解析参数 → root、OS、架构 → 角色预检（订阅中心角色必须是“否”，否则返回 1，不下载）→ 取 L1（`/run/lock/singbox-sub-manager.lock`，30 秒）→ 取 L3（`/run/lock/proxyctl-reality.lock`，10 秒）→ 持锁复查角色 → 检查实例事务 → 判定本机 `proxyctl` → 下载并验证候选 → 只读兼容检查 → 保存旧副本 → 替换 → 验证。
+顺序（先到先停）：解析参数 → root、OS、架构 → 角色预检（订阅中心角色必须是“否”，否则返回 1，不下载）→ 取 L1（`/run/lock/singbox-sub-manager.lock`，30 秒）→ 取 L3（`/run/lock/proxyctl-reality.lock`，10 秒）→ 取 L4（`/run/lock/proxyctl-hysteria2.lock`，10 秒）→ 持锁复查角色 → 检查实例事务 → 判定本机 `proxyctl` → 下载并验证候选 → 只读兼容检查 → 保存旧副本 → 替换 → 验证。
 
-- **实例事务**：`/var/lib/proxyctl-reality-txn/` 或 `/var/lib/.proxyctl-reality-txn.tomb-*` 存在时返回 1，提示先执行 `sudo proxyctl node service recover`，不下载，`proxyctl` 字节不变。
+- **实例事务**：`/var/lib/proxyctl-reality-txn/`、`/var/lib/proxyctl-hy2-txn/` 或对应 `.tomb-*` 墓碑存在时返回 1，提示先执行 `sudo proxyctl node service recover`（或 `--type hysteria2`），不下载，`proxyctl` 字节不变。
 - **本机 `proxyctl` 的判定**：
 
 | 本机 proxyctl | 处理 |
@@ -191,13 +189,13 @@ sudo bash bootstrap-node.sh --upgrade
 | 版本高于固定版本 | 返回 1，不降级 |
 | 版本低于固定版本 | 升级 |
 
-- **候选验证**（任一项失败：删除临时文件，返回 1，其余一概不动）：在 `/usr/local/bin/` 里用 `mktemp` 建临时文件 → 下载 `proxyctl` 与 `checksums.txt`（每个文件 120 秒）→ SHA256 → `version` 必须等于 `v0.10.2` → `node service --help` 退出码为 0。
-- **只读兼容检查**：用通过验证的候选二进制读取本机实例，防止升级后新版本读不懂旧实例。`/var/lib/proxyctl-reality/`、`/etc/proxyctl-reality/`、unit 文件、`/usr/local/lib/proxyctl-reality/` 四个资产根**全部不存在**时没有状态需要验证，跳过；只要有任何一个存在（包括残缺的、悬空符号链接）就执行候选的 `node service show`，必须在 15 秒内（含它自己等 L3）返回 0，stdout 丢弃，诊断信息（stderr）保留。未知 schema、状态不一致、锁超时、执行失败、超时都拒绝升级，返回 1，原二进制、`.sha256`、旧副本和全部实例资产保持不变。检查不会迁移或改写任何状态。
-  锁交接：父进程一直持有 L1（所以实例变更和共享二进制替换都被挡住）、关闭自己的 fd 8 释放 L3；子进程不继承 fd 8 和 fd 9，由 `show` 自己取得并释放 L3。子进程结束后父进程重新取 L3（10 秒），复查角色、事务区/墓碑，并确认四个资产根下每一项的存在性、类型、内容、属主和 mode 与检查前一致；有变化或重取不到锁返回 1，不替换。超时或收到信号时先终止并回收子进程及其子孙，再清理、解锁。
+- **候选验证**（任一项失败：删除临时文件，返回 1，其余一概不动）：在 `/usr/local/bin/` 里用 `mktemp` 建临时文件 → 下载 `proxyctl` 与 `checksums.txt`（每个文件 120 秒）→ SHA256 → `version` 必须等于 `v0.11.0` → `node service --help` 退出码为 0。
+- **只读兼容检查**：用通过验证的候选二进制读取本机实例，防止升级后新版本读不懂旧实例。仅当 Reality（`/var/lib/proxyctl-reality/`、`/etc/proxyctl-reality/`、unit 文件、`/usr/local/lib/proxyctl-reality/`）与独立 Hysteria2（`/var/lib/proxyctl-hy2/`、`/etc/proxyctl-hy2/`、unit 文件、`/usr/local/lib/proxyctl-hy2/`）的资产根**全部不存在**时才跳过；只要任一协议有资产存在（包括残缺或悬空符号链接），就分别执行候选的 `node service show`（Reality）和/或 `node service show --type hysteria2`（Hysteria2），每次必须在 15 秒内（含其自身等锁）返回 0，stdout 丢弃，诊断信息（stderr）保留。未知 schema、状态不一致、锁超时、执行失败、超时都拒绝升级，返回 1，原二进制、`.sha256`、旧副本和全部实例资产保持不变。检查不会迁移或改写任何状态。
+  锁交接：父进程一直持有 L1（挡住实例变更与共享二进制替换），在检查前先采集本机资产指纹并按反序释放 L4、L3；子进程不继承锁 fd，由 `show` 各自取得并释放 L3/L4。子进程结束后父进程按 `L3 -> L4` 顺序重新取锁（各 10 秒），复查角色、双协议事务区/墓碑，并确认所有资产根下每一项的存在性、类型、内容、属主和 mode 与检查前一致；有变化或重取不到锁返回 1，不替换。超时或收到信号时先终止并回收子进程及其子孙，再清理、解锁。
 - **旧副本**：`/var/lib/proxyctl-bootstrap/previous/`（目录 root:root 0700；`proxyctl` 0700，`proxyctl.sha256` 0600），只保留最近一次升级前的那一对，下次升级时覆盖。每个文件先写同目录临时文件、fsync、再 rename，两个文件写完并 fsync 目录后，核对旧副本两文件互相匹配且等于当前安装的字节，才允许开始替换；保存失败返回 1，已安装的二进制和 `.sha256` 不变。保存期间断电可能留下**不匹配的旧副本**，它不能直接用于人工回滚（见下文哈希门禁）。该目录不属于 Reality 实例，不参与角色检测。
-- **替换与验证**：先 rename 二进制（0755），再 rename `.sha256`（0644），都是同目录临时文件；验证已安装二进制的哈希等于 `.sha256`、`proxyctl version` 等于 `v0.10.2`。替换或验证失败：从旧副本恢复两个文件并校验，恢复成功返回 4，恢复失败返回 5，两种情况都输出旧副本路径。
+- **替换与验证**：先 rename 二进制（0755），再 rename `.sha256`（0644），都是同目录临时文件；验证已安装二进制的哈希等于 `.sha256`、`proxyctl version` 等于 `v0.11.0`。替换或验证失败：从旧副本恢复两个文件并校验，恢复成功返回 4，恢复失败返回 5，两种情况都输出旧副本路径。
 - **信号**：替换开始之前收到 SIGINT/SIGTERM（下载、兼容检查、保存旧副本期间）：终止并回收子进程，删除临时文件，返回 1。替换开始之后、验证完成之前收到：不打断替换，按失败规则恢复旧副本，返回 4（恢复失败 5）。验证全部通过即成功边界，之后收到的信号只完成临时文件清理和解锁，返回 0，不回滚。
-- **成功后**：stderr 提示新版本固定的 sing-box 版本可能与实例当前使用的不同，请执行 `sudo proxyctl node service show` 查看，必要时 `sudo proxyctl node service reinstall`；锁 fd 8、9 在退出前已关闭。
+- **成功后**：stderr 提示新版本固定的 sing-box 版本可能与实例当前使用的不同，请执行 `sudo proxyctl node service show`（或 `--type hysteria2`）查看，必要时 `sudo proxyctl node service reinstall`（或 `--type hysteria2`）；锁 fd 7、8、9（L4、L3、L1）在退出前已关闭。
 
 ### 退出码（升级模式）
 
@@ -283,16 +281,16 @@ sudo bash bootstrap-node.sh --replace-proxyctl
 
 ## 交互菜单（`sudo proxyctl node`，Task 10，规格 §4.4）
 
-节点机上不带参数运行 `sudo proxyctl node`（stdin 与 stdout 都是终端）即可用菜单完成安装与日常管理，不必记住命令行参数；管道或脚本里仍只输出用法并返回 2。非 root 时只提示用 `sudo` 重新运行（返回 1），不读取角色。菜单首行显示“订阅中心=是/否/不确定”与 Reality 代理服务的状态；当前状态下不可用的项照样显示并注明原因。存在未完成的事务时，角色行下方给出 `sudo proxyctl node service recover`（发布事务则是 `sudo proxyctl node publish --recover`），菜单没有恢复项。
+节点机上不带参数运行 `sudo proxyctl node`（stdin 与 stdout 都是终端）即可用菜单完成安装与日常管理，不必记住命令行参数；管道或脚本里仍只输出用法并返回 2。非 root 时只提示用 `sudo` 重新运行（返回 1），不读取角色。菜单首行显示“订阅中心=是/否/不确定”、Reality 与 Hysteria2 代理服务的状态；当前状态下不可用的项照样显示并注明原因。存在未完成的事务时，角色行下方给出 `sudo proxyctl node service recover`（Hysteria2 为 `sudo proxyctl node service recover --type hysteria2`，发布事务为 `sudo proxyctl node publish --recover`），菜单没有恢复项。
 
 节点机上可用的项：
 
-- **安装 VLESS Reality 服务**：依次问节点名称、服务端地址、监听端口、SNI。服务端地址的默认值来自对 `api.ipify.org` 的 IPv4 探测（10 秒超时，仅 IPv4），**只是默认值，须你确认或修改**；探测失败时手动输入。SNI 默认 `www.microsoft.com`，同样须确认。提示：大量部署共用同一个 SNI，与云厂商的 IP 段组合在一起，可能成为可识别的特征，建议按需选择不同的、本机所在网络可达的站点。
+- **安装代理服务（VLESS Reality / Hysteria2）**：先选择协议，再依次问节点名称、服务端地址、监听端口、SNI。服务端地址的默认值来自对 `api.ipify.org` 的 IPv4 探测（10 秒超时，仅 IPv4），**只是默认值，须你确认或修改**；探测失败时手动输入。VLESS Reality 默认 SNI 为 `www.microsoft.com`（在订阅中心同机部署时默认端口为 `8443` 并拒绝 80/443），独立 Hysteria2 默认 UDP 端口 `443`、SNI 为 `www.bing.com`，均须确认。提示：大量部署共用同一个 SNI，与云厂商的 IP 段组合在一起，可能成为可识别的特征，建议按需选择不同的、本机所在网络可达的站点。
 - **显示注册命令**：等同 `node service show`，输出粘贴到订阅中心的那一条命令。
 - **幂等重装**：等同 `node service reinstall`。
 - **卸载**：先选“保留身份”或“彻底清除”（已卸载但保留身份的状态只能彻底清除）；彻底清除时再询问是否导出备份归档（归档含私钥，没有受支持的导入方式，见上文）。
 
-每一项都是：收集输入 → 打印等价的完整命令 → 询问确认 → 调用同一个 `node service ...` 命令。**确认之前不取锁、不写入任何文件**；所有确认默认“否”（`[y/N]`），只有只读的“显示注册命令”默认“是”（`[Y/n]`，直接回车即执行 `node service show`）。回答“否”（或任何不是 `y`/`yes` 的内容）、在默认“否”的确认处直接回车、或输入结束（Ctrl-D），都是无副作用的取消。确认之后菜单把控制权交给该命令，退出码、报错和 SIGINT/SIGTERM 行为与直接运行它完全一致（菜单不改写它们）。订阅中心一侧的菜单项见 README“交互菜单”一节和 [cli-reference.md](cli-reference.md)。
+每一项都是：收集输入 → 打印等价的完整命令 → 询问确认 → 调用同一个 `node service ...` 命令。**确认之前不取锁、不写入任何文件**；所有确认默认“否”（`[y/N]`），只有只读的“显示注册命令”默认“是”（`[Y/n]`，直接回车即执行 `node service show`）。回答“否”（或任何不是 `y`/`yes` 的内容）、在默认“否”的确认处直接回车、或输入结束（Ctrl-D），都是无副作用的取消。确认之后菜单把控制权交给该命令，退出码、报错和 SIGINT/SIGTERM 行为与直接运行它完全一致（菜单不改写它们）。订阅中心一侧的菜单项见 [cli-reference.md](cli-reference.md)。
 
 ## 已实现：只读检测
 
