@@ -21,7 +21,7 @@
 
 这一前提只覆盖可信根**之下**的目录；可信根自身及其祖先目录按设计允许是符号链接、照常被跟随解析，不在本节防御范围内（`--out` 的父目录、`DestRoot`、`SnapshotRoot`、`BackupDir` 等可信根的解析方式本身不变）。
 
-生产部署（以 root 运行，`/etc/singbox-sub-manager`、`/etc/sing-box`、`/etc/caddy`、`/var/lib/singbox-sub-manager` 等目录均为 root 属主、默认权限不允许其他用户写入）满足该前提。**该前提被破坏时**（即某个不可信主体对这条路径上的某个目录拥有写权限），本工具只提供上面第 1–4 条与下述「检测能力」，**不提供**以下三项：
+生产部署（以 root 运行，`/etc/singbox-sub-manager`、`/etc/caddy`、`/var/lib/singbox-sub-manager` 等目录均为 root 属主、默认权限不允许其他用户写入；旧版还包含 `/etc/sing-box`）满足该前提。**该前提被破坏时**（即某个不可信主体对这条路径上的某个目录拥有写权限），本工具只提供上面第 1–4 条与下述「检测能力」，**不提供**以下三项：
 
 - **A. 写入与删除始终落在可信根之内。** 文件描述符绑定的是 inode 而不是路径；拥有父目录写权限的主体可以把已打开的子目录整体移出可信根，此后相对该描述符的写入仍会成功，并落在根外——没有可移植的操作系统原语能在执行变更的同一时刻确认「该描述符仍在根内」。
 - **B. 新建目录的设权限与清理作用于本次创建的那个目录。** 没有可移植原语能原子地「创建目录并返回其描述符」；在这两步之间，攻击者可以把新建目录换成另一个真实目录，本工具无法识别这种替换。
@@ -33,18 +33,18 @@
 
 ## 主机锁编排（`internal/hostlock`）的安全前提（v0.10 起）
 
-`internal/hostlock` 把 v0.10 新增的三把主机级锁（L1 安装锁、L2 恢复锁、L3 Reality 节点锁）统一为固定的 L1→L2→L3 加锁顺序、反向释放顺序，供 `node` 默认 CRUD、`backup`、`restore`、`merge-nodes.sh` 等调用点共用。这只是一套进程内的编排约定，不是可验证的运行时不变量：
+`internal/hostlock` 将全部四把主机级锁（L1 安装锁、L2 恢复锁、L3 Reality 节点锁、L4 独立 Hysteria2 节点锁）统一为固定的 L1→L2→L3→L4 加锁顺序、反向释放顺序，供 `node` 默认 CRUD、`backup`、`restore`、`merge-nodes.sh`、`node service` 等调用点共用。这只是一套进程内的编排约定，不是可验证的运行时不变量：
 
-- **顺序由调用约定保证，不由内核强制。** 任何调用点如果绕过 `hostlock.Acquire` 直接对 L1/L2/L3 路径执行 `flock`，或者以错误顺序调用，都可能造成死锁或绕过串行——这与其他锁编排代码同样依赖约定而非机制强制一致。
-- **锁文件描述符不得被继承后再次申请。** 同一把 `flock` 锁，从继承的文件描述符上再次申请（即使在同一进程内，或子进程持有父进程已打开的 fd）会阻塞或产生误判；`exec` 前必须显式关闭锁 fd（shell 侧的 `exec 9>&-`），子进程方式调用时被调用者不得再申请调用者已持有的锁。`install-proxy.sh` 持有安装锁期间以子进程方式调用的 `merge`、`health`、`version`、`backup`、`restore` 均遵守这条规则。
-- **反向角色检查是尽力而为的一致性检查，不是访问控制。** 取得相应锁后检查本机是否同时存在 Reality 节点资产与订阅中心资产（或遗留的发布/Reality 事务），目的是防止误配置把同一台主机同时当作两种角色使用；它读取的是 `internal/realitynode` 的只读状态判定，不修改任何路径，检查失败与检查通过之间仍存在竞态窗口（例如另一个持有更高层级权限的进程在复查之后创建了 Reality 资产），本设计不消除这个窗口，只降低误用概率。
-- **锁不提供全局串行保证。** 详见 `README.md`「锁的适用范围（已知限制）」一节列出的、仍可能与之并发的旧路径（`install-proxy.sh` 在未持有恢复锁的窗口内调用 `merge`、用户手动执行的 `merge`/`subscription build`、默认 CRUD 与独立 `restore` 之间）。
+- **顺序由调用约定保证，不由内核强制。** 任何调用点如果绕过 `hostlock.Acquire` 直接对 L1/L2/L3/L4 路径执行 `flock`，或者以错误顺序调用，都可能造成死锁或绕过串行——这与其他锁编排代码同样依赖约定而非机制强制一致。
+- **锁文件描述符不得被继承后再次申请。** 同一把 `flock` 锁，从继承的文件描述符上再次申请（即使在同一进程内，或子进程持有父进程已打开的 fd）会阻塞或产生误判。自 v0.11.0 起，受支持的父子脚本在调用写正式订阅根的 `proxyctl merge` 或安装器触发的 `proxyctl restore` 时，通过显式传入 `--l1-fd`/`--l2-fd` 交接并核验已持有的继承 fd（子进程校验后直接复用，不再重复 `flock`）；其余 `exec` 与子进程调用（例如只读兼容检查、进入交互菜单或调用旧版 `proxyctl`）仍须在调用前显式关闭锁 fd（如 shell 侧 `exec 9>&-`），且子进程不得再次申请父进程已持有的锁。
+- **反向角色检查是尽力而为的一致性检查，不是访问控制。** 取得相应锁后检查本机角色、Reality/Hysteria2 节点资产及遗留事务，目的是防止误配置或非法共存（如纯节点机误写默认 `nodes.conf`，或订阅中心部署 80/443 Reality）；它读取的是只读状态判定，不修改任何路径，检查失败与检查通过之间仍存在竞态窗口（例如另一个持有更高层级权限的进程在复查之后创建了节点资产），本设计不消除这个窗口，只降低误用概率。
+- **锁的适用范围与并发边界。** 自 v0.11.0 起所有写路径统一遵循 `L1 -> L2 -> L3 -> L4` 锁序：`install-proxy.sh install`、写入正式订阅根的 `proxyctl merge` / `subscription build`、`merge-nodes.sh` 与 `publish` 均持 `L1 -> L2`，独立 `restore` 持 `L1 -> L2 -> L3 -> L4`，默认 CRUD 持 `L1`；仅写入非正式临时目录的 `merge` / `subscription build` 及只读 `--dry-run` 不加锁。详见 [docs/troubleshooting.md](docs/troubleshooting.md#锁顺序与并发保护)「锁顺序与并发保护」一节。
 
 依据：`docs/superpowers/specs/2026-09-18-v0.10-reality-node-install-design.md` 第 11 节。
 
 ## 共用事务引擎（`internal/transaction`）的安全前提（v0.10 起）
 
-`internal/transaction` 是 Reality 实例生命周期（install/reinstall/uninstall/purge/recover）和订阅中心发布共用的 journal、安全路径原语与正向步骤执行器。它复用 v0.7.1 为 `internal/backup` 建立的 openat 加固模式（可信根、逐级 `O_NOFOLLOW|O_DIRECTORY` 打开、变更前祖先链复核），但是一份独立实现，不导出或修改 `internal/backup` 的任何公共符号——两者的复验对象不同：`internal/backup` 复验的是同一次调用内已持有的文件描述符，`internal/transaction` 复验的是持久化在 journal `dir_ids` 里、可能跨越进程重启（recover）读取的记录。
+`internal/transaction` 是 Reality 实例生命周期（install/reinstall/uninstall/purge/recover）、独立 Hysteria2 实例生命周期（v0.11 起）和订阅中心发布共用的 journal、安全路径原语与正向步骤执行器。它复用 v0.7.1 为 `internal/backup` 建立的 openat 加固模式（可信根、逐级 `O_NOFOLLOW|O_DIRECTORY` 打开、变更前祖先链复核），但是一份独立实现，不导出或修改 `internal/backup` 的任何公共符号——两者的复验对象不同：`internal/backup` 复验的是同一次调用内已持有的文件描述符，`internal/transaction` 复验的是持久化在 journal `dir_ids` 里、可能跨越进程重启（recover）读取的记录。
 
 - **事务快照含敏感数据。** `snapshot` 步骤把修改前的文件原样复制进事务区 `snap/` 目录（mode 0600）；对 Reality 实例而言，这可能包括 `secrets.json` 中的私钥。事务区、其墓碑目录，以及任何导出的事务证据，都必须按含私钥文件对待：不得作为诊断信息附加到 issue、日志或截图，委托运维人员处理事务区或墓碑时同样适用私钥、订阅 token 等敏感信息的通用披露限制。
 - **临时文件名格式与作用范围。** 事务在受管路径所在目录中创建的一切临时文件，文件名固定为 `.proxyctl-txn-<txn_id>-<十进制序号>`（`TempName`）；journal 会拒绝任何不匹配这个格式、或与其他步骤重复的登记名字，防止把真实文件名误当作临时名登记。这个格式只在受管路径自身的目录内使用（例如 `/etc/proxyctl-reality/`、`/usr/local/lib/proxyctl-reality/versions/<v>/`、发布目录），不会出现在事务区内部（`journal.json(.tmp)`、`dl/`、`snap/` 使用各自固定或专属的名字，不匹配这个格式，也不参与“未登记临时名”扫描）。“未登记临时名”扫描只检查匹配这个格式、却不在当前 journal `steps[].temps`/`rollback_steps[].temps` 中登记的文件；扫描只看受管路径所在目录本身，不递归、不跟随符号链接，也不解读其他程序自己的临时文件（例如 `nodes.WriteFile` 的 `.nodes.*.tmp`）。
@@ -98,7 +98,7 @@
 - **HTTPS 验证证明的是“本机 Caddy 现在对该域名提供的正文”，不是对公网可达性的检查。** 验证连接固定拨 `127.0.0.1:443`，以订阅域名作 TLS SNI 和 Host，TLS 1.2 及以上、系统根证书校验、不跟随重定向，并逐字节比较响应正文的 SHA-256（连接策略与 `proxyctl health` 一致，但 health 只返回布尔结果，这里需要正文哈希，所以单独实现）；因此公网上同内容的响应、同一台机器上其他虚拟主机的响应都不能让验证通过。每个文件 10 秒超时；超时、取消或错误都按验证失败处理并回滚。这不是访问控制：持有 token 的人仍能下载订阅，token 的保密与轮换不由本机制提供。
 - **回滚成功只按本地状态判定。** 回滚完成条件是三个文件的内容、权限、属主和“原本不存在”都已核对恢复；回滚之后对恢复出的文件再做的 HTTPS 复验只产生告警，不改变退出码、不保留事务区——这样 Caddy 故障不会让一个遗留事务区把默认 `nodes.conf` 的管理整体锁死。提交（验证通过）之后只有 staging 与事务区的向前清理，不再回滚。
 - **取消与超时。** 收到 SIGINT/SIGTERM 时取消主 context：修改受管路径之前返回 1；之后使用独立的 120 秒预算完成回滚（不受主 context 影响），成功返回 4，失败或超时返回 5 并保留事务区；提交之后继续完成向前清理，不回滚。HTTPS 验证、锁等待都受 context 约束，连接和 goroutine 在每条退出路径上释放。
-- **并发保证有限。** 发布持有 L1+L2，只与同样持有这些锁的路径（`merge-nodes.sh`、`install-proxy.sh` 的 install/update/rollback、`backup`、`restore`、`monitor`、默认 CRUD）串行；`install-proxy.sh` 在只持有 L1 时调用的 `proxyctl merge`、用户手动执行的 `proxyctl merge` / `subscription build` 不加锁，仍可能与发布并发写订阅文件——本版本不解决，详见 `README.md`「锁的适用范围（已知限制）」。
+- **并发边界。** 发布持有 L1+L2，与 `merge-nodes.sh`、`install-proxy.sh` 的 install/update/rollback、写入正式订阅根的 `proxyctl merge` / `subscription build`、`backup`、`restore`、`monitor`、默认 CRUD 均串行；仅写入非正式临时目录的 `proxyctl merge` / `subscription build` 不加锁。详见 [docs/troubleshooting.md](docs/troubleshooting.md#锁顺序与并发保护)「锁顺序与并发保护」一节。
 - **发布永不创建身份文件。** 发布只读取 `install.json` 的 `domain`/`subscription_root`/`token_file` 与固定默认 `nodes.conf`，不创建 `install.json`、token、发布目录或 `nodes.conf`；缺少时拒绝并提示重新运行安装器。
 
 依据：`docs/superpowers/specs/2026-09-18-v0.10-reality-node-install-design.md` 第 7.1–7.6、10、11、13 节。
