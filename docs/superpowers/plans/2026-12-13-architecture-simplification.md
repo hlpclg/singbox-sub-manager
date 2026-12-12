@@ -47,3 +47,18 @@ reinstall、uninstall、recover 五个文件。原文件 2740 → 596、1589 →
 
 规格和质量审查通过，提交前复核 12 个文件摘要一致。README 不适用，无用户行为变化。
 Shell 未变，不重复执行 AS3 专项。
+
+## AS5 · 历史构建与死路径清理审计（已封账）
+
+基线 c4802fd。L0 纯审计记录，删除 0 项，已跟踪文件数 262 → 262，代码与脚本 0 变更。
+
+- `Makefile` `package`（`dist/proxy-installer.tar.gz`，仅 `186f6c2` 初始提交引入）：全仓代码、测试、CI、release.yml 及文档均无仓内调用；正式发布已由 `release.yml` 产出 5 份独立资产与 `checksums.txt`。该目标 `tar` 虽排除 `.git`/`bin`/`dist`，但打包工作目录仍可能包含未排除的忽略文件，验收仅执行 dry-run，不运行实际打包。因无法确认外部消费者，予以保留并记录。
+- 无 `//go:generate` 或其他无消费者生成逻辑；13 份 `testdata`（`internal/backup/testdata/v0.7.0-backup.tar.gz`、`internal/transaction/testdata/schema1/journal.json`、`internal/realitynode/testdata/` 下 11 份 fixture）均有兼容或集成测试用途，全部保留。
+- `docs/aws.md`（被 README 引用）、`docs/reality-node-validation.md`（被 CI/release/测试引用）、`docs/walkthrough-v0.2.0.md`（历史演练记录）、`examples/nodes.conf.example` 与 `docs/superpowers/` 历史规格/计划均保留。
+- HEAD `README.md` 中的旧三资产说明在用户工作区既有修改中已移除，本任务保持不碰；本地未跟踪/忽略资产（`bin/`、`dist/`、`proxyctl`、`plan.md` 等）保持不碰。
+
+验收（日志 `/tmp/AS5-gates.log`）：`make -n build test fmt check package` 退出码 0；只读断网容器（不设 `DIST_DIR`）执行 `bash tests/test_release_assets.sh` 通过（164/164）。纯文档记录复用 AS4 Go 1.22.12 完整门禁（`/tmp/AS4-gates.log`，15 包普通与 race、`go vet`、`gofmt -l .`、`GOOS=darwin go build ./...` 全通过），无需重复运行 Go。README 不适用，未触碰 6 份用户文档。
+
+主提交 e46d06f。独立复核了目标历史、发布清单、测试引用与工作区差异，规格与质量审查通过。
+2026-12-13 核对 bed0f80 至本项仅验收记录改变，Go 门禁证据仍有效。
+没有引入运行时 I/O、取消、超时或清理路径。外部打包调用情况仍未知。
