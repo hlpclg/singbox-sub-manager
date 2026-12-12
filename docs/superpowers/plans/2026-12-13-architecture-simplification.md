@@ -31,3 +31,19 @@ bash tests/test_shared_guards.sh 54/54，含正文漂移、缺失与截断负例
 命名卷 singbox-gomod 和 singbox-gobuild。AS3 在 Go 1.22.12 linux/arm64 下
 go test -count=1 ./... 和 go test -race -count=1 ./... 各 15 包通过，
 go vet ./... 成功，gofmt -l . 无输出。各项提交前后核对差异、暂存清单、状态和提交统计。
+
+## AS4 · 服务职责拆分（已封账）
+
+基线 db7240d，主提交 bed0f80。L1 原包机械移动，按事务生命周期风险做专项核对。
+Reality 与 Hy2 各保留 service.go 放共享定义和 Show，分别另建 txn、install、
+reinstall、uninstall、recover 五个文件。原文件 2740 → 596、1589 → 340 行，
+各包最大文件 943、518 行。总计 4329 → 4439 行，增量来自文件头、导入和定位注释。
+
+| 契约 | 检查 | 结果 |
+| --- | --- | --- |
+| 符号、签名、初始化及函数体 | Go 解析器按声明比较非注释 token，核对 go doc -all、导入和包级变量 | 121 + 41 个非导入声明全等，仅调整失效位置注释，lifecycleHook 留在原文件 |
+| 事务、失败恢复、取消超时及释放 | go test -count=1 ./internal/realitynode ./internal/hy2node，含 TestServiceCrashRecovery、TestServiceRecoverMatrix、TestCancellationMatrix、TestUninstallRollbackTimeout | 两包通过，聚焦 vet 与格式检查通过 |
+| 全仓兼容 | 同 AS3 的完整 Go 门禁重新执行，另跑 GOOS=darwin go build ./... | 15 包普通和 race 均通过，vet 与构建成功，格式无输出 |
+
+规格和质量审查通过，提交前复核 12 个文件摘要一致。README 不适用，无用户行为变化。
+Shell 未变，不重复执行 AS3 专项。
