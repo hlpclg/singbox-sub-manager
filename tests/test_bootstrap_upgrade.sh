@@ -40,7 +40,7 @@ trap cleanup EXIT
 
 SCRIPT="$REPO_ROOT/bootstrap-node.sh"
 SCRIPT_UNDER_TEST="$SCRIPT"
-FIXED_VERSION="v0.11.0"
+FIXED_VERSION="v0.12.0"
 OLD_VERSION="v0.9.0"
 
 pass=0
@@ -711,7 +711,7 @@ test_upgrade_table() {
   expect "same version: locks free" locks_free
 
   up_case table-newer
-  make_installed "v0.12.0" 0 valid
+  make_installed "v0.13.0" 0 valid
   OLD_SHA="$(sha_of "$BIN")"
   run_boot --upgrade
   expect_rc "newer installed: 1 (no downgrade)" 1
@@ -720,11 +720,11 @@ test_upgrade_table() {
   expect "newer installed: unchanged" installed_is_old
 
   up_case table-newer-patch
-  make_installed "v0.11.1" 0 valid
+  make_installed "v0.12.1" 0 valid
   OLD_SHA="$(sha_of "$BIN")"
   run_boot --upgrade
-  expect_rc "v0.11.1 > v0.11.0: 1" 1
-  expect "v0.11.1: no download" no_curl
+  expect_rc "v0.12.1 > v0.12.0: 1" 1
+  expect "v0.12.1: no download" no_curl
 
   local ov
   for ov in v0.9.0 v0.9.9 v0.8.0; do

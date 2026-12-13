@@ -17,7 +17,7 @@ v0.10 起有两类主机，升级入口不同。**先确认这台主机是哪一
 从**目标版本的 Release** 下载 `bootstrap-node.sh` 与 `checksums.txt`（脚本内置的版本就是目标版本，不接受环境变量或参数覆盖），校验通过后再执行（任一步或校验失败即停止）：
 
 ```bash
-BASE="https://github.com/hlpclg/singbox-sub-manager/releases/download/v0.11.0"
+BASE="https://github.com/hlpclg/singbox-sub-manager/releases/download/v0.12.0"
 curl -fsSLO "${BASE}/bootstrap-node.sh" \
   && curl -fsSLO "${BASE}/checksums.txt" \
   && grep -E '^[0-9a-fA-F]{64} [ *]bootstrap-node\.sh$' checksums.txt | sha256sum -c - \
@@ -83,10 +83,10 @@ sudo ./install-proxy.sh rollback --to backup-20260909T100000Z.tar.gz
 
 - **为何不能再运行旧版 `install-proxy.sh update`**：v0.9.0 的 `install-proxy.sh update` 固定拉取 GitHub `releases/latest`（当前已是 `v0.11.0+`），且在持 `L1` 锁调用 `proxyctl restore` 时不传递 `--l1-fd`；而 `v0.11.0+` 的 `proxyctl restore` 在未交接 `--l1-fd` 时会主动申请 `L1`（与持锁的旧脚本冲突），并且强制校验纯中心归档（拒绝含 `etc/sing-box/config.json`、缺 `"mode": "center"` 或缺 `/.well-known/proxyctl-health` 的旧快照）。因此**切勿**在 v0.9/v0.10 旧主机上用旧脚本执行 `update`。
 - **历史资产变更记录**：自 v0.10 起，Release 的 `checksums.txt` 除两个 `proxyctl-linux-*` 二进制外，固定包含 `install-proxy.sh`、`merge-nodes.sh`、`bootstrap-node.sh` 三个脚本条目（共 5 份资产，文件名均不带路径）。
-- **当前升级路径**：旧版（含 v0.9 / v0.10）订阅中心请直接先按下方命令从目标 Release（如 `v0.11.0`）同 tag 下载并校验新版脚本，再按上方 [纯订阅中心迁移与升级要求](#纯订阅中心迁移与升级要求) 完成旧配置备份、残留 `sing-box` 清理与重跑新版 `install-proxy.sh <domain> [email]`：
+- **当前升级路径**：旧版（含 v0.9 / v0.10）订阅中心请直接先按下方命令从目标 Release（如 `v0.12.0`）同 tag 下载并校验新版脚本，再按上方 [纯订阅中心迁移与升级要求](#纯订阅中心迁移与升级要求) 完成旧配置备份、残留 `sing-box` 清理与重跑新版 `install-proxy.sh <domain> [email]`：
 
   ```bash
-  TAG="v0.11.0"
+  TAG="v0.12.0"
   BASE="https://github.com/hlpclg/singbox-sub-manager/releases/download/${TAG}"
   curl -fsSLO "${BASE}/install-proxy.sh" \
     && curl -fsSLO "${BASE}/merge-nodes.sh" \

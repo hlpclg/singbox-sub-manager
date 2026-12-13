@@ -30,7 +30,7 @@ trap cleanup EXIT
 
 SCRIPT="$REPO_ROOT/bootstrap-node.sh"
 SCRIPT_UNDER_TEST="$SCRIPT"
-FIXED_VERSION="v0.11.0"
+FIXED_VERSION="v0.12.0"
 
 pass=0
 fail=0
@@ -513,7 +513,7 @@ test_row_same_version_no_capability() {
 
 test_row_newer() {
   local v flag
-  for v in v0.11.1 v0.12.0 v1.0.0 v0.11.10; do
+  for v in v0.12.1 v0.13.0 v1.0.0 v0.12.10; do
     for flag in none replace; do
       new_case "row-newer-$v-$flag"
       make_installed "$v" 0 valid
