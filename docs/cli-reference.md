@@ -200,7 +200,7 @@ sudo bash bootstrap-node.sh [--replace-proxyctl] [--type vless-reality|hysteria2
 
 - `--replace-proxyctl`：本机 `/usr/local/bin/proxyctl` 的 `.sha256` 缺失或与二进制不符时，授权重新安装固定版本的 `proxyctl`。它不会替换或降级校验通过的 `proxyctl`，也不会传给 `proxyctl`。可以和其他参数同时出现，位置不限。
 - 已安装同一协议后不能重复执行 `install`（返回 1，更新请用 `reinstall` 或先 `uninstall --purge`）；若通过无参菜单已完成某协议安装，无需再对同一协议执行 `install`（同机可继续安装另一协议）。
-- 固定版本（`v0.11.0`）是脚本内置的，不接受环境变量或参数覆盖。下载每个文件限时 120 秒，锁等待最长 30 秒。
+- 固定版本（`v0.12.0`）是脚本内置的，不接受环境变量或参数覆盖。下载每个文件限时 120 秒，锁等待最长 30 秒。
 - 退出码：`1` 修改之前失败（非 root、OS 或架构不支持、订阅中心角色不是“否”、取锁超时、下载或校验失败、本机 `proxyctl` 决策表要求停止）；`2` 用法错误；带参数或进入菜单时，其余退出码就是被 exec 的 `proxyctl` 命令的退出码。
 - 决策表、角色预检和锁顺序见 [reality-node.md](reality-node.md) 的“首次安装”一节。
 
@@ -304,7 +304,7 @@ sudo ./install-proxy.sh sub.example.com admin@example.com
 也可以单独运行 `merge-nodes.sh`（先下载并校验指定脚本，失败停止），避免重装服务：
 
 ```bash
-BASE="https://github.com/hlpclg/singbox-sub-manager/releases/download/v0.11.0"
+BASE="https://github.com/hlpclg/singbox-sub-manager/releases/download/v0.12.0"
 curl -fsSLO "${BASE}/merge-nodes.sh" \
   && curl -fsSLO "${BASE}/checksums.txt" \
   && grep -E '^[0-9a-fA-F]{64} [ *]merge-nodes\.sh$' checksums.txt | sha256sum -c - \
@@ -312,7 +312,7 @@ curl -fsSLO "${BASE}/merge-nodes.sh" \
   && sudo ./merge-nodes.sh
 ```
 
-`merge-nodes.sh` 会下载并校验 GitHub Release 中的 `proxyctl`。这要求项目已发布对应的 `v0.11.0`（或由 `PROXYCTL_VERSION` 指定的）Release。
+`merge-nodes.sh` 会下载并校验 GitHub Release 中的 `proxyctl`。这要求项目已发布对应的 `v0.12.0`（或由 `PROXYCTL_VERSION` 指定的）Release。
 
 `proxyctl` 校验与执行逻辑：
 - 只复用固定路径 `/usr/local/bin/proxyctl`，且要求版本匹配、当前 SHA256 与同路径 `.sha256` 记录一致；

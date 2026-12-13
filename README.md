@@ -37,7 +37,7 @@
 下载 `install-proxy.sh` 与 `checksums.txt`，先校验指定脚本的 SHA256 通过后再执行（任一步或校验失败即停止）：
 
 ```bash
-BASE="https://github.com/hlpclg/singbox-sub-manager/releases/download/v0.11.0"
+BASE="https://github.com/hlpclg/singbox-sub-manager/releases/download/v0.12.0"
 curl -fsSLO "${BASE}/install-proxy.sh" \
   && curl -fsSLO "${BASE}/checksums.txt" \
   && grep -E '^[0-9a-fA-F]{64} [ *]install-proxy\.sh$' checksums.txt | sha256sum -c - \
@@ -52,7 +52,7 @@ curl -fsSLO "${BASE}/install-proxy.sh" \
 **独立节点机**（订阅中心已自带 `proxyctl`，同机部署请勿运行 `bootstrap-node.sh`）：下载并先校验 `bootstrap-node.sh`，校验通过后执行：
 
 ```bash
-BASE="https://github.com/hlpclg/singbox-sub-manager/releases/download/v0.11.0"
+BASE="https://github.com/hlpclg/singbox-sub-manager/releases/download/v0.12.0"
 curl -fsSLO "${BASE}/bootstrap-node.sh" \
   && curl -fsSLO "${BASE}/checksums.txt" \
   && grep -E '^[0-9a-fA-F]{64} [ *]bootstrap-node\.sh$' checksums.txt | sha256sum -c - \

@@ -445,7 +445,7 @@ test_probe_three_states
 REAL_BIN="${PROXYCTL_REAL_BIN:-}"
 if [[ -z "$REAL_BIN" ]] && command -v go >/dev/null 2>&1 && [[ "$(uname -s)" == "Linux" ]]; then
   REAL_BIN="$TEST_DIR/proxyctl-real"
-  (cd "$REPO_ROOT" && go build -ldflags="-X main.Version=v0.11.0" -o "$REAL_BIN" ./cmd/proxyctl)
+  (cd "$REPO_ROOT" && go build -ldflags="-X main.Version=v0.12.0" -o "$REAL_BIN" ./cmd/proxyctl)
 fi
 
 if [[ -n "$REAL_BIN" && -x "$REAL_BIN" && -w /run/lock ]]; then
@@ -616,7 +616,7 @@ test_install_and_merge_reality_compat_gate() {
   local cand_src="$d/cand-src"
   cat > "$cand_src" <<'EOF'
 #!/usr/bin/env bash
-if [[ "${1:-}" == "version" ]]; then echo "v0.11.0"; exit 0; fi
+if [[ "${1:-}" == "version" ]]; then echo "v0.12.0"; exit 0; fi
 if [[ "${1:-}" == "monitor" && "${2:-}" == "--help" ]]; then exit 0; fi
 if [[ "${1:-}" == "merge" && "${2:-}" == "--help" ]]; then
   echo "Usage of merge:" >&2
@@ -696,7 +696,7 @@ EOF
   set +e
   PATH="$d/fakebin:$PATH" \
   PROXYCTL_BIN="$d/bin/proxyctl" \
-  PROXYCTL_VERSION="v0.11.0" \
+  PROXYCTL_VERSION="v0.12.0" \
   PROXYCTL_REPOSITORY="example/repo" \
   REALITY_LOCK_FILE="$d/l3.lock" \
   HY2_LOCK_FILE="$d/l4.lock" \
@@ -733,7 +733,7 @@ EOF
   set +e
   PATH="$d/fakebin:$PATH" \
   PROXYCTL_BIN="$d/bin/proxyctl" \
-  PROXYCTL_VERSION="v0.11.0" \
+  PROXYCTL_VERSION="v0.12.0" \
   PROXYCTL_REPOSITORY="example/repo" \
   REALITY_LOCK_FILE="$d/l3.lock" \
   HY2_LOCK_FILE="$d/l4.lock" \
@@ -1303,7 +1303,7 @@ EOF
   cat > "$bdir/dl/proxyctl-linux-amd64" <<EOF
 #!/usr/bin/env bash
 case "\${1:-}" in
-  version) echo "v0.11.0"; exit 0 ;;
+  version) echo "v0.12.0"; exit 0 ;;
   node)
     if [[ "\${2:-}" == "service" && "\${3:-}" == "--help" ]]; then exit 0; fi
     if [[ "\${2:-}" == "service" && "\${3:-}" == "show" && "\${4:-}" == "--type" && "\${5:-}" == "hysteria2" ]]; then
