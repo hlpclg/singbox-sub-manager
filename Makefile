@@ -18,6 +18,8 @@ check:
 	go test ./...
 	go vet ./...
 
-package: check build
-	mkdir -p dist
-	tar -czf dist/proxy-installer.tar.gz --exclude=.git --exclude=bin --exclude=dist .
+package:
+	bash scripts/package-archive.sh --clean-output
+	$(MAKE) check
+	$(MAKE) build
+	bash scripts/package-archive.sh
