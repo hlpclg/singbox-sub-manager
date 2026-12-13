@@ -1399,9 +1399,80 @@ EOF
   fi
 }
 
+# ---------------------------------------------------------------------------
+# Shared shell function sync guard (AS3, 12 groups)
+# ---------------------------------------------------------------------------
+
+extract_fn_body_from() {
+  local file="$1" name="$2"
+  [[ -f "$file" ]] || return 1
+  awk -v name="$name" '
+    BEGIN { found=0; active=0; closed=0; n=0 }
+    $0 ~ "^" name "\\(\\)[[:space:]]*\\{$" { if (++found > 1) exit 2; active=1; next }
+    active { if ($0 == "}") { active=0; closed=1; next }; print; n++ }
+    END { if (found != 1 || active != 0 || closed != 1 || n == 0) exit 1 }
+  ' "$file"
+}
+
+assert_same_fn_body() {
+  local file_a="$1" fn_a="$2" file_b="$3" fn_b="$4" body_a body_b
+  body_a="$(extract_fn_body_from "$file_a" "$fn_a")" || return 1
+  body_b="$(extract_fn_body_from "$file_b" "$fn_b")" || return 1
+  [[ "$body_a" == "$body_b" ]]
+}
+
+verify_shared_shell_functions() {
+  local i="$1" b="$2" m="$3" fn
+  for fn in sha256_file sha256_stdin reality_roots hy2_roots all_instance_roots hy2_assets_absent; do
+    assert_same_fn_body "$i" "$fn" "$b" "$fn" && assert_same_fn_body "$i" "$fn" "$m" "$fn" || return 1
+  done
+  assert_same_fn_body "$i" reality_assets_absent "$b" instance_assets_absent &&
+    assert_same_fn_body "$i" reality_assets_absent "$m" reality_assets_absent || return 1
+  assert_same_fn_body "$i" snapshot_reality_assets "$b" snapshot_assets &&
+    assert_same_fn_body "$i" snapshot_reality_assets "$m" snapshot_reality_assets || return 1
+  assert_same_fn_body "$i" detect_subscription_center_role "$m" detect_subscription_center_role || return 1
+  for fn in bg_arm bg_disarm wait_bg; do
+    assert_same_fn_body "$b" "$fn" "$m" "$fn" || return 1
+  done
+}
+
+test_shared_shell_functions_stay_in_sync() {
+  local i="$REPO_ROOT/install-proxy.sh" b="$REPO_ROOT/bootstrap-node.sh" m="$REPO_ROOT/merge-nodes.sh"
+  local mut="$TEST_DIR/sync:mut"
+  mkdir -p "$mut"
+
+  if verify_shared_shell_functions "$i" "$b" "$m"; then
+    ok "all 12 shared shell function groups match across scripts"
+  else
+    bad "shared shell function groups drifted in repository scripts"
+  fi
+
+  awk '/^sha256_file\(\)[[:space:]]*\{$/{f=1} f&&/sha256sum/{sub(/sha256sum/,"sha256sum  ");f=0} {print}' "$m" > "$mut/merge.sh"
+  if ! verify_shared_shell_functions "$i" "$b" "$mut/merge.sh"; then
+    ok "shared function sync guard fails on body drift"
+  else
+    bad "shared function sync guard missed body drift"
+  fi
+
+  awk '/^snapshot_assets\(\)[[:space:]]*\{$/{s=1;next} s&&/^\}$/{s=0;next} !s{print}' "$b" > "$mut/bootstrap.sh"
+  if ! verify_shared_shell_functions "$i" "$mut/bootstrap.sh" "$m"; then
+    ok "shared function sync guard fails on missing function"
+  else
+    bad "shared function sync guard missed missing function"
+  fi
+
+  awk '/^detect_subscription_center_role\(\)[[:space:]]*\{$/{print;getline;print;exit} {print}' "$i" > "$mut/install.sh"
+  if ! verify_shared_shell_functions "$mut/install.sh" "$b" "$m"; then
+    ok "shared function sync guard fails on truncated function"
+  else
+    bad "shared function sync guard missed truncated function"
+  fi
+}
+
 test_pure_center_legacy_singbox_and_archive_guards
 test_install_health_probe_signal_cancel
 test_hy2_shell_guards_and_compat_gate
+test_shared_shell_functions_stay_in_sync
 
 echo
 echo "shared guard tests: $pass passed, $fail failed"

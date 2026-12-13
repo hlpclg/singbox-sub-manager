@@ -145,14 +145,11 @@ func readTrustedRealityListenPort(roots realitynode.Roots, fsys realitynode.Stat
 	return inst.ListenPort, nil
 }
 
-// restoreGuardReason implements spec §4.2 item 2 for proxyctl restore:
+// restoreGuardReasonWithHy2 implements spec §4.2 item 2 for proxyctl restore:
 // first enforce publish-transaction protection unconditionally, then inspect
-// Reality instance state (allowing clean non-80/443 coexistence while
-// refusing unfinished transactions, inconsistent assets, and 80/443 instances).
-func restoreGuardReason(roots realitynode.Roots, fsys realitynode.StateFS, publishTxnDir, publishTombGlob string) string {
-	return restoreGuardReasonWithHy2(roots, fsys, hy2node.Roots{}, hy2node.StateFS{}, publishTxnDir, publishTombGlob)
-}
-
+// Reality and Hysteria2 instance states (allowing clean non-80/443
+// coexistence while refusing unfinished transactions, inconsistent assets,
+// and 80/443 Reality instances).
 func restoreGuardReasonWithHy2(
 	roots realitynode.Roots,
 	fsys realitynode.StateFS,
@@ -196,14 +193,11 @@ func restoreGuardReasonWithHy2(
 	return ""
 }
 
-// defaultNodesGuardReason implements spec §4.2 item 4 for default nodes.conf
-// compat CRUD: enforce publish-transaction protection unconditionally, and
-// refuse only on standalone node hosts (role == StatusNo with Reality/Hy2 assets);
-// co-hosted subscription centers (role == StatusYes) are allowed.
-func defaultNodesGuardReason(detectRole func() role.Result, roots realitynode.Roots, fsys realitynode.StateFS, publishTxnDir, publishTombGlob string) string {
-	return defaultNodesGuardReasonWithHy2(detectRole, roots, fsys, hy2node.Roots{}, hy2node.StateFS{}, publishTxnDir, publishTombGlob)
-}
-
+// defaultNodesGuardReasonWithHy2 implements spec §4.2 item 4 for default
+// nodes.conf compat CRUD: enforce publish-transaction protection
+// unconditionally, and refuse only on standalone node hosts (role == StatusNo
+// with Reality/Hy2 assets); co-hosted subscription centers (role == StatusYes)
+// are allowed.
 func defaultNodesGuardReasonWithHy2(
 	detectRole func() role.Result,
 	roots realitynode.Roots,

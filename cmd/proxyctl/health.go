@@ -72,6 +72,42 @@ func componentSpecFromHost(c role.HostComponents) health.ComponentSpec {
 	return spec
 }
 
+// populateComponentHealthConfig populates host-role and installed node
+// runtime fields on cfg using caller-supplied paths and runtime info readers.
+func populateComponentHealthConfig(
+	cfg *health.Config,
+	components role.HostComponents,
+	nodesPath string,
+	readRealityInfo func() (role.RealityRuntimeInfo, bool),
+	readHy2Info func() (role.Hy2RuntimeInfo, bool),
+) {
+	if healthAllChecks == nil {
+		if components.CenterEnabled() {
+			cfg.UninitializedSubscription, cfg.SubscriptionStateError = health.EvaluateSubscriptionState(
+				components.Center.Status == role.StatusYes,
+				nodesPath,
+			)
+		} else {
+			// Pure node or empty host has no /var/www/proxy-sub; check root filesystem.
+			cfg.SubscriptionRoot = "/"
+		}
+	}
+	if components.Reality.Status == realitynode.StatusInstalled {
+		if info, ok := readRealityInfo(); ok {
+			cfg.RealityPort = info.ListenPort
+			cfg.RealityConfig = info.ConfigPath
+			cfg.RealitySingboxBin = info.SingboxBin
+		}
+	}
+	if components.Hy2.Status == hy2node.StatusInstalled {
+		if info, ok := readHy2Info(); ok {
+			cfg.Hy2Port = info.ListenPort
+			cfg.Hy2Config = info.ConfigPath
+			cfg.Hy2SingboxBin = info.SingboxBin
+		}
+	}
+}
+
 func cmdHealth(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("health", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -99,29 +135,7 @@ func cmdHealth(args []string, stdout, stderr io.Writer) int {
 	} else {
 		checks = health.ChecksForComponents(componentSpecFromHost(components))
 	}
-	if components.CenterEnabled() && healthAllChecks == nil {
-		cfg.UninitializedSubscription, cfg.SubscriptionStateError = health.EvaluateSubscriptionState(
-			components.Center.Status == role.StatusYes,
-			healthDefaultNodesPath,
-		)
-	} else if !components.CenterEnabled() && healthAllChecks == nil {
-		// Pure node or empty host has no /var/www/proxy-sub; check root filesystem.
-		cfg.SubscriptionRoot = "/"
-	}
-	if components.Reality.Status == realitynode.StatusInstalled {
-		if info, ok := healthReadRealityInfo(); ok {
-			cfg.RealityPort = info.ListenPort
-			cfg.RealityConfig = info.ConfigPath
-			cfg.RealitySingboxBin = info.SingboxBin
-		}
-	}
-	if components.Hy2.Status == hy2node.StatusInstalled {
-		if info, ok := healthReadHy2Info(); ok {
-			cfg.Hy2Port = info.ListenPort
-			cfg.Hy2Config = info.ConfigPath
-			cfg.Hy2SingboxBin = info.SingboxBin
-		}
-	}
+	populateComponentHealthConfig(&cfg, components, healthDefaultNodesPath, healthReadRealityInfo, healthReadHy2Info)
 
 	concurrentIDs := health.ConcurrentIDsForComponents()
 

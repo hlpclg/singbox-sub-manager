@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/hlpclg/singbox-sub-manager/internal/health"
+	"github.com/hlpclg/singbox-sub-manager/internal/hy2node"
 	"github.com/hlpclg/singbox-sub-manager/internal/realitynode"
 	"github.com/hlpclg/singbox-sub-manager/internal/role"
 )
@@ -290,6 +291,7 @@ func TestHealth_ComponentWiring(t *testing.T) {
 		oldChecks := healthAllChecks
 		oldDetect := healthDetectComponents
 		oldReadReality := healthReadRealityInfo
+		oldReadHy2 := healthReadHy2Info
 		oldNodesPath := healthDefaultNodesPath
 		healthAllChecks = nil
 		return func() {
@@ -297,6 +299,7 @@ func TestHealth_ComponentWiring(t *testing.T) {
 			healthAllChecks = oldChecks
 			healthDetectComponents = oldDetect
 			healthReadRealityInfo = oldReadReality
+			healthReadHy2Info = oldReadHy2
 			healthDefaultNodesPath = oldNodesPath
 		}
 	}
@@ -488,6 +491,69 @@ func TestHealth_ComponentWiring(t *testing.T) {
 			t.Errorf("disk.space checked %q on non-center host, want \"/\"", statPath)
 		}
 	})
+
+	t.Run("dual-protocol cohost wires Reality and Hy2 info and handles read failures", func(t *testing.T) {
+		defer restore()()
+		dir := t.TempDir()
+		nodesFile := filepath.Join(dir, "nodes.conf")
+		if err := os.WriteFile(nodesFile, []byte("# schema-version: 2\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		healthDefaultNodesPath = nodesFile
+		healthDetectComponents = func() role.HostComponents {
+			return role.HostComponents{
+				Center:  role.Result{Status: role.StatusYes},
+				Reality: realitynode.DetectResult{Status: realitynode.StatusInstalled},
+				Hy2:     hy2node.DetectResult{Status: hy2node.StatusInstalled},
+			}
+		}
+		healthReadRealityInfo = func() (role.RealityRuntimeInfo, bool) {
+			return role.RealityRuntimeInfo{
+				ListenPort: 8443,
+				ConfigPath: "/etc/proxyctl-reality/config.json",
+				SingboxBin: "/usr/local/lib/proxyctl-reality/versions/1.14.1/sing-box",
+			}, true
+		}
+		healthReadHy2Info = func() (role.Hy2RuntimeInfo, bool) {
+			return role.Hy2RuntimeInfo{
+				ListenPort: 8444,
+				ConfigPath: "/etc/proxyctl-hy2/config.json",
+				SingboxBin: "/usr/local/lib/proxyctl-hy2/versions/1.14.1/sing-box",
+			}, true
+		}
+		healthResolveConfig = func(domain string, _ func(string) ([]byte, error)) health.Config {
+			return health.Config{
+				Domain:           "sub.example.test",
+				SubscriptionRoot: dir,
+				Token:            "abcdef0123456789abcdef0123456789",
+				Timeouts:         health.DefaultTimeouts(),
+				Runner:           fakeHealthRunner{},
+				DiskFree:         func(string) (uint64, error) { return 10 << 30, nil },
+			}
+		}
+		var stdout, stderr bytes.Buffer
+		_ = cmdHealth([]string{"--json"}, &stdout, &stderr)
+		checks := parseReport(t, stdout.Bytes())
+		for _, want := range []string{"service.reality", "port.reality", "config.reality", "service.hy2", "port.hy2", "config.hy2"} {
+			if _, ok := checks[want]; !ok {
+				t.Errorf("dual-protocol cohost missing check %q", want)
+			}
+		}
+
+		// When runtime info readers return false, checks still run without panic and report failure cleanly.
+		healthReadRealityInfo = func() (role.RealityRuntimeInfo, bool) { return role.RealityRuntimeInfo{}, false }
+		healthReadHy2Info = func() (role.Hy2RuntimeInfo, bool) { return role.Hy2RuntimeInfo{}, false }
+		stdout.Reset()
+		stderr.Reset()
+		code := cmdHealth([]string{"--json"}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("exit = %d, want 1 when runtime info unavailable", code)
+		}
+		checks = parseReport(t, stdout.Bytes())
+		if checks["port.reality"].Status != health.StatusFail || checks["port.hy2"].Status != health.StatusFail {
+			t.Errorf("expected port.reality and port.hy2 FAIL when runtime info missing, got reality=%+v hy2=%+v", checks["port.reality"], checks["port.hy2"])
+		}
+	})
 }
 
 type fakeHealthRunner struct{}
@@ -497,4 +563,155 @@ func (fakeHealthRunner) Run(_ context.Context, name string, args ...string) heal
 		return health.CommandResult{Stdout: "active\n", ExitCode: 0}
 	}
 	return health.CommandResult{ExitCode: 0}
+}
+
+type captureConfigCheck struct {
+	called   *bool
+	captured *health.Config
+}
+
+func (c captureConfigCheck) ID() string   { return "test.capture" }
+func (c captureConfigCheck) Name() string { return "capture config" }
+func (c captureConfigCheck) Run(_ context.Context, cfg health.Config) health.Result {
+	*c.called = true
+	*c.captured = cfg
+	return health.Result{
+		ID:      c.ID(),
+		Name:    c.Name(),
+		Status:  health.StatusPass,
+		Message: "captured",
+	}
+}
+
+func TestCmdHealthDualProtocolRuntimeConfigInjection(t *testing.T) {
+	realityInfo := role.RealityRuntimeInfo{
+		ListenPort: 18443,
+		ConfigPath: "/etc/proxyctl-reality/custom-reality.json",
+		SingboxBin: "/usr/local/lib/proxyctl-reality/versions/1.14.1/sing-box-reality",
+	}
+	hy2Info := role.Hy2RuntimeInfo{
+		ListenPort: 28444,
+		ConfigPath: "/etc/proxyctl-hy2/custom-hy2.json",
+		SingboxBin: "/usr/local/lib/proxyctl-hy2/versions/1.14.2/sing-box-hy2",
+	}
+
+	cases := []struct {
+		name           string
+		realityOK      bool
+		hy2OK          bool
+		wantReality    role.RealityRuntimeInfo
+		wantHy2        role.Hy2RuntimeInfo
+		realityPayload role.RealityRuntimeInfo
+		hy2Payload     role.Hy2RuntimeInfo
+	}{
+		{
+			name:           "both reality and hy2 succeed",
+			realityOK:      true,
+			hy2OK:          true,
+			realityPayload: realityInfo,
+			hy2Payload:     hy2Info,
+			wantReality:    realityInfo,
+			wantHy2:        hy2Info,
+		},
+		{
+			name:           "reality read fails while hy2 succeeds",
+			realityOK:      false,
+			hy2OK:          true,
+			realityPayload: realityInfo,
+			hy2Payload:     hy2Info,
+			wantReality:    role.RealityRuntimeInfo{},
+			wantHy2:        hy2Info,
+		},
+		{
+			name:           "hy2 read fails while reality succeeds",
+			realityOK:      true,
+			hy2OK:          false,
+			realityPayload: realityInfo,
+			hy2Payload:     hy2Info,
+			wantReality:    realityInfo,
+			wantHy2:        role.Hy2RuntimeInfo{},
+		},
+		{
+			name:           "both reality and hy2 reads fail",
+			realityOK:      false,
+			hy2OK:          false,
+			realityPayload: realityInfo,
+			hy2Payload:     hy2Info,
+			wantReality:    role.RealityRuntimeInfo{},
+			wantHy2:        role.Hy2RuntimeInfo{},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			origResolve := healthResolveConfig
+			origChecks := healthAllChecks
+			origDetect := healthDetectComponents
+			origReadReality := healthReadRealityInfo
+			origReadHy2 := healthReadHy2Info
+			origNodesPath := healthDefaultNodesPath
+			defer func() {
+				healthResolveConfig = origResolve
+				healthAllChecks = origChecks
+				healthDetectComponents = origDetect
+				healthReadRealityInfo = origReadReality
+				healthReadHy2Info = origReadHy2
+				healthDefaultNodesPath = origNodesPath
+			}()
+
+			var called bool
+			var got health.Config
+
+			healthResolveConfig = func(domain string, _ func(string) ([]byte, error)) health.Config {
+				return health.Config{
+					Domain:   domain,
+					Timeouts: health.DefaultTimeouts(),
+				}
+			}
+			healthDetectComponents = func() role.HostComponents {
+				return role.HostComponents{
+					Center:  role.Result{Status: role.StatusYes},
+					Reality: realitynode.DetectResult{Status: realitynode.StatusInstalled},
+					Hy2:     hy2node.DetectResult{Status: hy2node.StatusInstalled},
+				}
+			}
+			healthReadRealityInfo = func() (role.RealityRuntimeInfo, bool) {
+				return tc.realityPayload, tc.realityOK
+			}
+			healthReadHy2Info = func() (role.Hy2RuntimeInfo, bool) {
+				return tc.hy2Payload, tc.hy2OK
+			}
+			healthAllChecks = func() []health.Check {
+				return []health.Check{captureConfigCheck{called: &called, captured: &got}}
+			}
+
+			var stdout, stderr bytes.Buffer
+			code := cmdHealth([]string{"--json"}, &stdout, &stderr)
+			if code != 0 {
+				t.Fatalf("cmdHealth exit = %d, want 0; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+			}
+			if !called {
+				t.Fatalf("captureConfigCheck was not executed")
+			}
+
+			if got.RealityPort != tc.wantReality.ListenPort {
+				t.Errorf("cfg.RealityPort = %d, want %d", got.RealityPort, tc.wantReality.ListenPort)
+			}
+			if got.RealityConfig != tc.wantReality.ConfigPath {
+				t.Errorf("cfg.RealityConfig = %q, want %q", got.RealityConfig, tc.wantReality.ConfigPath)
+			}
+			if got.RealitySingboxBin != tc.wantReality.SingboxBin {
+				t.Errorf("cfg.RealitySingboxBin = %q, want %q", got.RealitySingboxBin, tc.wantReality.SingboxBin)
+			}
+			if got.Hy2Port != tc.wantHy2.ListenPort {
+				t.Errorf("cfg.Hy2Port = %d, want %d", got.Hy2Port, tc.wantHy2.ListenPort)
+			}
+			if got.Hy2Config != tc.wantHy2.ConfigPath {
+				t.Errorf("cfg.Hy2Config = %q, want %q", got.Hy2Config, tc.wantHy2.ConfigPath)
+			}
+			if got.Hy2SingboxBin != tc.wantHy2.SingboxBin {
+				t.Errorf("cfg.Hy2SingboxBin = %q, want %q", got.Hy2SingboxBin, tc.wantHy2.SingboxBin)
+			}
+		})
+	}
 }
